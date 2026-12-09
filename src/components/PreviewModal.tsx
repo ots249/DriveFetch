@@ -11,12 +11,13 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  Share2,
   WrapText,
   X,
 } from 'lucide-react';
 import { DriveItem, ExportFormatPreference } from '../types/drive';
-import { fetchDriveFileContent } from '../lib/driveApi';
-import { formatBytes, formatDate, getReadableType } from '../lib/formatters';
+import { downloadDriveFileBlob, fetchDriveFileContent } from '../lib/driveApi';
+import { formatBytes, formatDate, getDownloadFilename, getReadableType } from '../lib/formatters';
 import {
   getHighResThumbnailUrl,
   getPreviewKind,
@@ -304,6 +305,39 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
     }
   };
 
+  const [isSharing, setIsSharing] = useState(false);
+
+  const canWebShare =
+    typeof navigator !== 'undefined' &&
+    typeof navigator.share === 'function' &&
+    typeof navigator.canShare === 'function';
+
+  const handleShareFile = async () => {
+    if (!canWebShare || isSharing) return;
+    setIsSharing(true);
+    try {
+      const blob = await downloadDriveFileBlob(item, accessToken, exportPref);
+      const filename = getDownloadFilename(item, exportPref);
+      const file = new File([blob], filename, {
+        type: blob.type || 'application/octet-stream',
+      });
+      if (navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          files: [file],
+          title: filename,
+        });
+      } else {
+        onDownload(item);
+      }
+    } catch (err: unknown) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        onDownload(item);
+      }
+    } finally {
+      setIsSharing(false);
+    }
+  };
+
   const activeSheet = sheets[activeSheetIdx] || null;
   const maxColCount = activeSheet
     ? activeSheet.rows.reduce((max, r) => Math.max(max, r.length), 0)
@@ -314,19 +348,19 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-950/60 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center p-0 sm:p-6 bg-slate-950/60 backdrop-blur-[2px]"
       role="dialog"
       aria-modal="true"
       aria-labelledby="preview-modal-title"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-5xl h-[86vh] max-h-[820px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg shadow-2xl flex flex-col overflow-hidden"
+        className="w-full sm:max-w-5xl h-[100dvh] sm:h-[86vh] sm:max-h-[820px] bg-white dark:bg-slate-900 border-0 sm:border border-slate-200 dark:border-slate-800 rounded-none sm:rounded-lg shadow-2xl flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}
-        <header className="px-4 sm:px-5 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="px-3 sm:px-5 py-2.5 sm:py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 sm:gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <FileTypeIcon item={item} className="w-5 h-5 shrink-0" />
             <div className="min-w-0">
               <h2
@@ -336,7 +370,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
               >
                 {item.name}
               </h2>
-              <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500 dark:text-slate-400">
+              <div className="flex flex-wrap items-center gap-x-1.5 sm:gap-x-2 text-[11px] sm:text-xs text-slate-500 dark:text-slate-400">
                 <span>{getReadableType(item)}</span>
                 <span aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums">
@@ -348,7 +382,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
             {files.length > 1 && currentIndex >= 0 && (
               <div className="hidden sm:flex items-center gap-1 mr-1.5 border-r border-slate-200 dark:border-slate-800 pr-2.5">
                 <button
@@ -381,7 +415,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
               type="button"
               disabled={isDownloading}
               onClick={() => onDownload(item)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap cursor-pointer"
             >
               {isDownloading ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -398,7 +432,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                 rel="noopener noreferrer"
                 title="Open in Google Drive"
                 aria-label="Open in Google Drive"
-                className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors"
+                className="min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center p-1.5 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors"
               >
                 <ExternalLink className="w-4 h-4" />
               </a>
@@ -408,9 +442,9 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
               type="button"
               onClick={onClose}
               aria-label="Close preview"
-              className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors cursor-pointer"
+              className="min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center p-1.5 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors cursor-pointer"
             >
-              <X className="w-4 h-4" />
+              <X className="w-5 h-5 sm:w-4 sm:h-4" />
             </button>
           </div>
         </header>
@@ -623,7 +657,7 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
                 type="button"
                 disabled={isDownloading}
                 onClick={() => onDownload(item)}
-                className="mt-1 inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors cursor-pointer"
+                className="mt-1 inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
                 Download file
@@ -631,6 +665,69 @@ export const PreviewModal: React.FC<PreviewModalProps> = ({
             </div>
           )}
         </div>
+
+        {/* Mobile Bottom Thumb Navigation & Download Bar (< sm) */}
+        <footer className="sm:hidden px-3 py-2 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2 shrink-0 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
+          {files.length > 1 && currentIndex >= 0 ? (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={!hasPrev}
+                onClick={() => hasPrev && onSelectFile(files[currentIndex - 1])}
+                aria-label="Previous file"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 disabled:opacity-35 rounded-lg cursor-pointer"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 px-1.5">
+                {currentIndex + 1}/{files.length}
+              </span>
+              <button
+                type="button"
+                disabled={!hasNext}
+                onClick={() => hasNext && onSelectFile(files[currentIndex + 1])}
+                aria-label="Next file"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 disabled:opacity-35 rounded-lg cursor-pointer"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+          ) : (
+            <div />
+          )}
+
+          <div className="flex items-center gap-2">
+            {canWebShare && (
+              <button
+                type="button"
+                disabled={isSharing || isDownloading}
+                onClick={() => void handleShareFile()}
+                className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded-lg disabled:opacity-50 cursor-pointer"
+              >
+                {isSharing ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Share2 className="w-4 h-4" />
+                )}
+                <span>Share</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={isDownloading}
+              onClick={() => onDownload(item)}
+              className="min-h-[44px] inline-flex items-center gap-1.5 px-4 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 rounded-lg disabled:opacity-50 cursor-pointer"
+            >
+              {isDownloading ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Download className="w-4 h-4" />
+              )}
+              <span>Download</span>
+            </button>
+          </div>
+        </footer>
       </div>
     </div>
   );

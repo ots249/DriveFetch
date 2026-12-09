@@ -79,6 +79,14 @@ export interface DownloadTaskItem {
   item: DriveItem;
 }
 
+export interface DownloadSpeedPoint {
+  elapsedSec: number;
+  label: string;
+  speedBps: number;
+  speedKBps: number;
+  bytesDownloaded: number;
+}
+
 export interface DownloadJobState {
   mode: 'zip' | 'individual' | 'directory';
   archiveName: string;
@@ -91,5 +99,7 @@ export interface DownloadJobState {
   completedCount: number;
   failedCount: number;
   activeFileName: string;
+  currentSpeedBps: number;
+  speedHistory: DownloadSpeedPoint[];
   errorMessage?: string;
 }

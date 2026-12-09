@@ -67,15 +67,19 @@ export const FileTable: React.FC<FileTableProps> = ({
   hasActiveFilters,
   onClearFilters,
 }) => {
-  const selectAllRef = useRef<HTMLInputElement>(null);
+  const selectAllDesktopRef = useRef<HTMLInputElement>(null);
+  const selectAllMobileRef = useRef<HTMLInputElement>(null);
 
   const selectedVisibleCount = items.filter((i) => selectedIds.has(i.id)).length;
   const allVisibleSelected = items.length > 0 && selectedVisibleCount === items.length;
   const someVisibleSelected = selectedVisibleCount > 0 && selectedVisibleCount < items.length;
 
   useEffect(() => {
-    if (selectAllRef.current) {
-      selectAllRef.current.indeterminate = someVisibleSelected;
+    if (selectAllDesktopRef.current) {
+      selectAllDesktopRef.current.indeterminate = someVisibleSelected;
+    }
+    if (selectAllMobileRef.current) {
+      selectAllMobileRef.current.indeterminate = someVisibleSelected;
     }
   }, [someVisibleSelected]);
 
@@ -88,15 +92,234 @@ export const FileTable: React.FC<FileTableProps> = ({
     );
   };
 
+  const emptyStateBlock = (
+    <div className="px-6 py-14 text-center">
+      <div className="max-w-sm mx-auto flex flex-col items-center gap-2.5">
+        {hasActiveFilters ? (
+          <>
+            <SearchX className="w-6 h-6 text-slate-400 dark:text-slate-500" />
+            <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+              No matching files
+            </p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              No items match your current search or category filter.
+            </p>
+            <button
+              type="button"
+              onClick={onClearFilters}
+              className="mt-1 min-h-[44px] px-4 py-2 text-xs font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 rounded-md transition-colors cursor-pointer"
+            >
+              Clear filters
+            </button>
+          </>
+        ) : (
+          <>
+            <FolderOpen className="w-6 h-6 text-slate-400 dark:text-slate-500" />
+            <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+              This folder is empty
+            </p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              There are no accessible files or subfolders in this directory.
+            </p>
+          </>
+        )}
+      </div>
+    </div>
+  );
+
   return (
     <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
-      <div className="overflow-x-auto">
-        <table className="w-full border-collapse text-left min-w-[640px]">
+      {/* Mobile Touch List View (< md) */}
+      <div className="md:hidden">
+        {/* Mobile Header: Select All + Sort Control */}
+        <div className="min-h-[48px] px-2 pr-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 flex items-center justify-between gap-2">
+          <label className="min-h-[44px] px-2 inline-flex items-center gap-2.5 text-xs font-medium text-slate-600 dark:text-slate-300 cursor-pointer">
+            <input
+              ref={selectAllMobileRef}
+              type="checkbox"
+              checked={allVisibleSelected}
+              disabled={items.length === 0 || isLoading}
+              onChange={onToggleSelectAllVisible}
+              aria-label="Select all visible items"
+              className="w-4 h-4 rounded border-slate-300 dark:border-slate-700 text-blue-700 focus:ring-blue-600/30 cursor-pointer disabled:opacity-40"
+            />
+            <span>
+              {selectedVisibleCount > 0 ? `${selectedVisibleCount} selected` : `Select all (${items.length})`}
+            </span>
+          </label>
+
+          <div className="flex items-center gap-1">
+            <select
+              aria-label="Sort items by"
+              value={sortField}
+              onChange={(e) => onSort(e.target.value as SortField)}
+              className="h-9 px-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md text-slate-700 dark:text-slate-200 focus:outline-none focus:border-blue-600"
+            >
+              <option value="name">Sort: Name</option>
+              <option value="type">Sort: Type</option>
+              <option value="size">Sort: Size</option>
+              <option value="modifiedTime">Sort: Date</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => onSort(sortField)}
+              aria-label={sortDirection === 'asc' ? 'Sort descending' : 'Sort ascending'}
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+            >
+              {sortDirection === 'asc' ? (
+                <ArrowUp className="w-3.5 h-3.5" />
+              ) : (
+                <ArrowDown className="w-3.5 h-3.5" />
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Mobile List Rows */}
+        {isLoading ? (
+          <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+            {Array.from({ length: 6 }).map((_, idx) => (
+              <div key={idx} className="min-h-[62px] px-3 py-2.5 flex items-center gap-3">
+                <div className="w-5 h-5 rounded bg-slate-100 dark:bg-slate-800 animate-pulse shrink-0" />
+                <div className="flex-1 space-y-2">
+                  <div
+                    className="h-3.5 rounded bg-slate-100 dark:bg-slate-800 animate-pulse"
+                    style={{ width: `${50 + ((idx * 13) % 35)}%` }}
+                  />
+                  <div className="h-2.5 w-28 rounded bg-slate-100 dark:bg-slate-800 animate-pulse" />
+                </div>
+                <div className="w-9 h-9 rounded bg-slate-100 dark:bg-slate-800 animate-pulse shrink-0" />
+              </div>
+            ))}
+          </div>
+        ) : items.length === 0 ? (
+          emptyStateBlock
+        ) : (
+          <ul className="divide-y divide-slate-100 dark:divide-slate-800/80">
+            {items.map((item) => {
+              const isSelected = selectedIds.has(item.id);
+              const isDownloadingSingle = activeSingleDownloadIds.has(item.id);
+              const exportSpec = item.isGoogleNative
+                ? getGoogleExportSpec(item.effectiveMimeType, exportPref)
+                : null;
+              const isUnsupportedNative = item.isGoogleNative && !exportSpec;
+              const typeLabel = getReadableType(item);
+              const modifiedText = item.modifiedTime
+                ? formatDate(item.modifiedTime)
+                : item.modifiedDisplay || '';
+              const sizeText = item.isFolder
+                ? 'Folder'
+                : item.isGoogleNative
+                  ? exportSpec?.label || 'Export'
+                  : formatBytes(item.size);
+
+              return (
+                <li
+                  key={item.id}
+                  onClick={() => {
+                    if (item.isFolder) {
+                      onOpenFolder(item);
+                    } else {
+                      onPreviewFile(item);
+                    }
+                  }}
+                  className={`min-h-[62px] px-1.5 py-2 flex items-center gap-1 transition-colors cursor-pointer active:bg-slate-100 dark:active:bg-slate-800/70 ${
+                    isSelected ? 'bg-blue-50/70 dark:bg-blue-950/30' : ''
+                  }`}
+                >
+                  {/* 44x44px Checkbox Touch Target */}
+                  <div
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleSelect(item.id);
+                    }}
+                    className="min-h-[44px] min-w-[44px] flex items-center justify-center shrink-0"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      onChange={() => {}}
+                      aria-label={`Select ${item.name}`}
+                      className="w-4 h-4 rounded border-slate-300 dark:border-slate-700 text-blue-700 focus:ring-blue-600/30 pointer-events-none"
+                    />
+                  </div>
+
+                  {/* Main Row Tap Target */}
+                  <div className="flex-1 min-w-0 flex items-center gap-2.5 py-1">
+                    <FileTypeIcon item={item} className="w-5 h-5 shrink-0" />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-[13px] font-medium text-slate-900 dark:text-slate-100 truncate">
+                        {item.name}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-x-1.5 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums mt-0.5">
+                        <span className="font-sans">{typeLabel}</span>
+                        {!item.isFolder && sizeText !== '—' && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>{sizeText}</span>
+                          </>
+                        )}
+                        {modifiedText && modifiedText !== '—' && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>{modifiedText}</span>
+                          </>
+                        )}
+                      </div>
+                      {viewScope === 'recursive' && item.relativePath && (
+                        <p className="text-[11px] text-slate-400 dark:text-slate-500 truncate mt-0.5">
+                          {item.relativePath}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* 44x44px Action Touch Target */}
+                  <div
+                    className="shrink-0 flex items-center"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {item.isFolder ? (
+                      <button
+                        type="button"
+                        disabled={isJobRunning}
+                        onClick={() => onDownloadSubfolderZip(item)}
+                        aria-label={`Download folder ${item.name} as ZIP`}
+                        className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 rounded-md disabled:opacity-40 cursor-pointer"
+                      >
+                        <FolderArchive className="w-4 h-4" />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isDownloadingSingle || isUnsupportedNative}
+                        onClick={() => onDownloadSingleFile(item)}
+                        aria-label={`Download ${item.name}`}
+                        className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 rounded-md disabled:opacity-35 cursor-pointer"
+                      >
+                        {isDownloadingSingle ? (
+                          <Loader2 className="w-4 h-4 animate-spin text-blue-600 dark:text-blue-400" />
+                        ) : (
+                          <Download className="w-4 h-4" />
+                        )}
+                      </button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+
+      {/* Desktop High-Density Data Table (>= md) */}
+      <div className="hidden md:block overflow-x-auto">
+        <table className="w-full border-collapse text-left">
           <thead>
             <tr className="h-10 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 text-xs font-medium text-slate-500 dark:text-slate-400">
               <th className="w-11 pl-4 pr-2">
                 <input
-                  ref={selectAllRef}
+                  ref={selectAllDesktopRef}
                   type="checkbox"
                   checked={allVisibleSelected}
                   disabled={items.length === 0 || isLoading}
@@ -135,7 +358,7 @@ export const FileTable: React.FC<FileTableProps> = ({
                   {renderSortIcon('size')}
                 </button>
               </th>
-              <th className="w-32 px-3 text-right hidden md:table-cell">
+              <th className="w-32 px-3 text-right">
                 <button
                   type="button"
                   onClick={() => onSort('modifiedTime')}
@@ -171,7 +394,7 @@ export const FileTable: React.FC<FileTableProps> = ({
                   <td className="px-3">
                     <div className="h-3 w-14 rounded bg-slate-100 dark:bg-slate-800 animate-pulse ml-auto" />
                   </td>
-                  <td className="px-3 hidden md:table-cell">
+                  <td className="px-3">
                     <div className="h-3 w-20 rounded bg-slate-100 dark:bg-slate-800 animate-pulse ml-auto" />
                   </td>
                   <td className="pl-2 pr-4">
@@ -181,38 +404,7 @@ export const FileTable: React.FC<FileTableProps> = ({
               ))
             ) : items.length === 0 ? (
               <tr>
-                <td colSpan={6} className="px-6 py-16 text-center">
-                  <div className="max-w-sm mx-auto flex flex-col items-center gap-2.5">
-                    {hasActiveFilters ? (
-                      <>
-                        <SearchX className="w-6 h-6 text-slate-400 dark:text-slate-500" />
-                        <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                          No matching files
-                        </p>
-                        <p className="text-xs text-slate-500 dark:text-slate-400">
-                          No items match your current search or category filter.
-                        </p>
-                        <button
-                          type="button"
-                          onClick={onClearFilters}
-                          className="mt-1 px-3 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 rounded-md transition-colors cursor-pointer"
-                        >
-                          Clear filters
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        <FolderOpen className="w-6 h-6 text-slate-400 dark:text-slate-500" />
-                        <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                          This folder is empty
-                        </p>
-                        <p className="text-xs text-slate-500 dark:text-slate-400">
-                          There are no accessible files or subfolders in this directory.
-                        </p>
-                      </>
-                    )}
-                  </div>
-                </td>
+                <td colSpan={6}>{emptyStateBlock}</td>
               </tr>
             ) : (
               items.map((item) => {
@@ -311,7 +503,7 @@ export const FileTable: React.FC<FileTableProps> = ({
                       {item.isFolder ? '—' : item.isGoogleNative ? 'Export' : formatBytes(item.size)}
                     </td>
 
-                    <td className="px-3 text-right font-mono tabular-nums text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap hidden md:table-cell">
+                    <td className="px-3 text-right font-mono tabular-nums text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
                       {modifiedText}
                     </td>
 

@@ -219,7 +219,8 @@ async function fetchPublicFileWithConfirm(
   });
 
   const ct = res.headers.get('content-type') || '';
-  if (!ct.includes('text/html')) {
+  const contentDisp = res.headers.get('content-disposition') || '';
+  if (!ct.includes('text/html') || contentDisp.toLowerCase().includes('attachment')) {
     return res;
   }
 
@@ -254,7 +255,20 @@ async function fetchPublicFileWithConfirm(
     });
   }
 
-  // Re-return original HTML response if no confirmation token was found (e.g. quota exceeded or private)
+  const looksLikeDriveInterstitial =
+    html.includes('uc-download-link') ||
+    html.includes('id="download-form"') ||
+    html.includes('Google Drive - Quota exceeded') ||
+    html.includes('Virus scan warning');
+
+  if (!looksLikeDriveInterstitial && res.status === 200) {
+    // Actual public .html file content
+    return new globalThis.Response(html, {
+      status: 200,
+      headers: res.headers,
+    });
+  }
+
   return new globalThis.Response(html, {
     status: res.status === 200 ? 403 : res.status,
     headers: res.headers,
