@@ -131,7 +131,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             disabled={isLoadingFolder || !urlInput.trim()}
             className="w-full py-2 px-4 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap cursor-pointer"
           >
-            {isLoadingFolder ? 'Loading folder...' : isAuthenticated ? 'Load folder' : 'Sign in & load'}
+            {isLoadingFolder ? 'Loading folder...' : 'Load folder'}
           </button>
         </form>
 

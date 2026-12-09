@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Download,
   ExternalLink,
+  Eye,
   FolderArchive,
   FolderOpen,
   Loader2,
@@ -37,6 +38,7 @@ interface FileTableProps {
   sortDirection: SortDirection;
   onSort: (field: SortField) => void;
   onOpenFolder: (folder: DriveItem) => void;
+  onPreviewFile: (file: DriveItem) => void;
   onDownloadSingleFile: (file: DriveItem) => void;
   onDownloadSubfolderZip: (folder: DriveItem) => void;
   activeSingleDownloadIds: Set<string>;
@@ -57,6 +59,7 @@ export const FileTable: React.FC<FileTableProps> = ({
   sortDirection,
   onSort,
   onOpenFolder,
+  onPreviewFile,
   onDownloadSingleFile,
   onDownloadSubfolderZip,
   activeSingleDownloadIds,
@@ -66,12 +69,9 @@ export const FileTable: React.FC<FileTableProps> = ({
 }) => {
   const selectAllRef = useRef<HTMLInputElement>(null);
 
-  const selectableFiles = items.filter((i) => !i.isFolder);
-  const selectedVisibleCount = selectableFiles.filter((i) => selectedIds.has(i.id)).length;
-  const allVisibleSelected =
-    selectableFiles.length > 0 && selectedVisibleCount === selectableFiles.length;
-  const someVisibleSelected =
-    selectedVisibleCount > 0 && selectedVisibleCount < selectableFiles.length;
+  const selectedVisibleCount = items.filter((i) => selectedIds.has(i.id)).length;
+  const allVisibleSelected = items.length > 0 && selectedVisibleCount === items.length;
+  const someVisibleSelected = selectedVisibleCount > 0 && selectedVisibleCount < items.length;
 
   useEffect(() => {
     if (selectAllRef.current) {
@@ -99,9 +99,9 @@ export const FileTable: React.FC<FileTableProps> = ({
                   ref={selectAllRef}
                   type="checkbox"
                   checked={allVisibleSelected}
-                  disabled={selectableFiles.length === 0 || isLoading}
+                  disabled={items.length === 0 || isLoading}
                   onChange={onToggleSelectAllVisible}
-                  aria-label="Select all visible files"
+                  aria-label="Select all visible items"
                   className="w-4 h-4 rounded border-slate-300 dark:border-slate-700 text-blue-700 focus:ring-blue-600/30 cursor-pointer disabled:opacity-40"
                 />
               </th>
@@ -145,7 +145,7 @@ export const FileTable: React.FC<FileTableProps> = ({
                   {renderSortIcon('modifiedTime')}
                 </button>
               </th>
-              <th className="w-24 pl-2 pr-4 text-right">Actions</th>
+              <th className="w-28 pl-2 pr-4 text-right">Actions</th>
             </tr>
           </thead>
 
@@ -216,56 +216,63 @@ export const FileTable: React.FC<FileTableProps> = ({
               </tr>
             ) : (
               items.map((item) => {
-                const isSelected = !item.isFolder && selectedIds.has(item.id);
+                const isSelected = selectedIds.has(item.id);
                 const isDownloadingSingle = activeSingleDownloadIds.has(item.id);
                 const exportSpec = item.isGoogleNative
                   ? getGoogleExportSpec(item.effectiveMimeType, exportPref)
                   : null;
                 const isUnsupportedNative = item.isGoogleNative && !exportSpec;
                 const typeLabel = getReadableType(item);
+                const modifiedText = item.modifiedTime
+                  ? formatDate(item.modifiedTime)
+                  : item.modifiedDisplay || '—';
 
                 return (
                   <tr
                     key={item.id}
-                    className={`h-[44px] transition-colors ${
+                    onClick={() => {
+                      if (item.isFolder) {
+                        onOpenFolder(item);
+                      } else {
+                        onPreviewFile(item);
+                      }
+                    }}
+                    className={`h-[44px] transition-colors cursor-pointer group ${
                       isSelected
                         ? 'bg-blue-50/60 dark:bg-blue-950/25'
                         : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
                     }`}
                   >
-                    <td className="pl-4 pr-2">
-                      {!item.isFolder ? (
-                        <input
-                          type="checkbox"
-                          checked={isSelected}
-                          onChange={() => onToggleSelect(item.id)}
-                          aria-label={`Select ${item.name}`}
-                          className="w-4 h-4 rounded border-slate-300 dark:border-slate-700 text-blue-700 focus:ring-blue-600/30 cursor-pointer"
-                        />
-                      ) : (
-                        <span className="block w-4 h-4" />
-                      )}
+                    <td
+                      className="pl-4 pr-2"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        onChange={() => onToggleSelect(item.id)}
+                        aria-label={`Select ${item.name}`}
+                        className="w-4 h-4 rounded border-slate-300 dark:border-slate-700 text-blue-700 focus:ring-blue-600/30 cursor-pointer"
+                      />
                     </td>
 
                     <td className="px-3 max-w-[380px]">
                       {item.isFolder ? (
-                        <button
-                          type="button"
-                          onClick={() => onOpenFolder(item)}
-                          className="flex items-center gap-2.5 text-left w-full group cursor-pointer py-1"
-                        >
+                        <div className="flex items-center gap-2.5 text-left w-full py-1">
                           <FileTypeIcon item={item} />
                           <span className="font-medium text-slate-900 dark:text-slate-100 group-hover:text-blue-700 dark:group-hover:text-blue-400 truncate transition-colors">
                             {item.name}
                           </span>
                           <ChevronRight className="w-3.5 h-3.5 text-slate-400 opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />
-                        </button>
+                        </div>
                       ) : (
                         <div className="flex items-center gap-2.5 min-w-0 py-1">
                           <FileTypeIcon item={item} />
                           <div className="min-w-0">
                             <p
-                              className="text-slate-800 dark:text-slate-100 truncate"
+                              className="text-slate-800 dark:text-slate-100 group-hover:text-blue-700 dark:group-hover:text-blue-400 truncate transition-colors"
                               title={item.name}
                             >
                               {item.name}
@@ -287,7 +294,10 @@ export const FileTable: React.FC<FileTableProps> = ({
                       <span>{typeLabel}</span>
                       {exportSpec && (
                         <>
-                          <span className="mx-1.5 text-slate-300 dark:text-slate-700" aria-hidden="true">
+                          <span
+                            className="mx-1.5 text-slate-300 dark:text-slate-700"
+                            aria-hidden="true"
+                          >
                             ·
                           </span>
                           <span className="font-mono text-[11px] text-slate-400 dark:text-slate-500">
@@ -302,11 +312,28 @@ export const FileTable: React.FC<FileTableProps> = ({
                     </td>
 
                     <td className="px-3 text-right font-mono tabular-nums text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap hidden md:table-cell">
-                      {formatDate(item.modifiedTime)}
+                      {modifiedText}
                     </td>
 
-                    <td className="pl-2 pr-4">
+                    <td
+                      className="pl-2 pr-4"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                      }}
+                    >
                       <div className="flex items-center justify-end gap-1">
+                        {!item.isFolder && (
+                          <button
+                            type="button"
+                            onClick={() => onPreviewFile(item)}
+                            title={`Preview ${item.name}`}
+                            aria-label={`Preview ${item.name}`}
+                            className="p-1.5 text-slate-400 dark:text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors cursor-pointer"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+
                         {item.isFolder ? (
                           <button
                             type="button"

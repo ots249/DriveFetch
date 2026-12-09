@@ -4,6 +4,7 @@ export interface DriveItem {
   mimeType: string;
   size: number | null;
   modifiedTime?: string;
+  modifiedDisplay?: string;
   webViewLink?: string;
   iconLink?: string;
   thumbnailLink?: string;
@@ -32,6 +33,7 @@ export interface DriveFolderMeta {
   webViewLink?: string;
   modifiedTime?: string;
   resourceKey?: string;
+  source?: 'oauth' | 'public';
 }
 
 export interface BreadcrumbNode {
@@ -78,7 +80,7 @@ export interface DownloadTaskItem {
 }
 
 export interface DownloadJobState {
-  mode: 'zip' | 'individual';
+  mode: 'zip' | 'individual' | 'directory';
   archiveName: string;
   phase: 'idle' | 'downloading' | 'zipping' | 'done' | 'cancelled' | 'error';
   tasks: DownloadTaskItem[];

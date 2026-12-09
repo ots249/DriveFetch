@@ -50,15 +50,17 @@ export const DownloadPanel: React.FC<DownloadPanelProps> = ({
   const getHeadline = () => {
     switch (job.phase) {
       case 'downloading':
-        return job.mode === 'zip'
-          ? `Fetching files for ${job.archiveName}.zip`
-          : `Downloading ${totalCount} file${totalCount === 1 ? '' : 's'} individually`;
+        if (job.mode === 'zip') return `Fetching files for ${job.archiveName}.zip`;
+        if (job.mode === 'directory') return `Saving files into "${job.archiveName}"`;
+        return `Downloading ${totalCount} file${totalCount === 1 ? '' : 's'} individually`;
       case 'zipping':
         return `Packaging ${job.archiveName}.zip`;
       case 'done':
-        return job.mode === 'zip'
-          ? `Saved ${job.archiveName}.zip`
-          : `Finished downloading ${job.completedCount} file${job.completedCount === 1 ? '' : 's'}`;
+        if (job.mode === 'zip') return `Saved ${job.archiveName}.zip`;
+        if (job.mode === 'directory') {
+          return `Saved ${job.completedCount} file${job.completedCount === 1 ? '' : 's'} to "${job.archiveName}"`;
+        }
+        return `Finished downloading ${job.completedCount} file${job.completedCount === 1 ? '' : 's'}`;
       case 'cancelled':
         return 'Download cancelled';
       case 'error':

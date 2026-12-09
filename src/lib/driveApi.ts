@@ -6,12 +6,14 @@ const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 export class DriveApiError extends Error {
   status: number;
   reason?: string;
+  requiresAuth?: boolean;
 
-  constructor(message: string, status: number, reason?: string) {
+  constructor(message: string, status: number, reason?: string, requiresAuth = false) {
     super(message);
     this.name = 'DriveApiError';
     this.status = status;
     this.reason = reason;
+    this.requiresAuth = requiresAuth;
   }
 }
 
@@ -21,6 +23,7 @@ interface RawDriveFile {
   mimeType: string;
   size?: string;
   modifiedTime?: string;
+  modifiedDisplay?: string;
   webViewLink?: string;
   iconLink?: string;
   thumbnailLink?: string;
@@ -54,11 +57,13 @@ function buildHeaders(
 async function parseErrorResponse(res: Response): Promise<DriveApiError> {
   let reason: string | undefined;
   let apiMessage = '';
+  let requiresAuth = false;
 
   try {
     const body = await res.json();
-    apiMessage = body?.error?.message || '';
+    apiMessage = body?.error?.message || body?.error || '';
     reason = body?.error?.errors?.[0]?.reason;
+    requiresAuth = Boolean(body?.requiresAuth);
   } catch {
     // Ignore JSON parse failures on non-JSON error responses
   }
@@ -67,7 +72,8 @@ async function parseErrorResponse(res: Response): Promise<DriveApiError> {
     return new DriveApiError(
       'Your Google Drive session expired. Please sign in again to continue.',
       401,
-      reason
+      reason,
+      true
     );
   }
   if (res.status === 403) {
@@ -75,27 +81,32 @@ async function parseErrorResponse(res: Response): Promise<DriveApiError> {
       return new DriveApiError(
         'Google Drive rate limit reached. Wait a moment and try again.',
         403,
-        reason
+        reason,
+        requiresAuth
       );
     }
     return new DriveApiError(
       apiMessage ||
-        'You do not have permission to access this folder. Make sure you signed in with the right Google account or that the folder is shared with you.',
+        'You do not have permission to access this folder. Make sure the folder is public or sign in with an authorized Google account.',
       403,
-      reason
+      reason,
+      requiresAuth
     );
   }
   if (res.status === 404) {
     return new DriveApiError(
-      'Folder not found. Check that the link is valid and that your Google account has access to it.',
+      apiMessage ||
+        'Folder not found. Check that the link is valid and shared.',
       404,
-      reason
+      reason,
+      requiresAuth
     );
   }
   return new DriveApiError(
     apiMessage || `Google Drive request failed (HTTP ${res.status}).`,
     res.status,
-    reason
+    reason,
+    requiresAuth
   );
 }
 
@@ -113,6 +124,7 @@ function normalizeDriveFile(raw: RawDriveFile, relativePath: string): DriveItem 
     mimeType: raw.mimeType,
     size: raw.size !== undefined ? Number(raw.size) : null,
     modifiedTime: raw.modifiedTime,
+    modifiedDisplay: raw.modifiedDisplay,
     webViewLink: raw.webViewLink,
     iconLink: raw.iconLink,
     thumbnailLink: raw.thumbnailLink,
@@ -126,6 +138,45 @@ function normalizeDriveFile(raw: RawDriveFile, relativePath: string): DriveItem 
     isGoogleNative,
     effectiveId,
     effectiveMimeType,
+  };
+}
+
+export async function fetchPublicFolderBundle(
+  folderId: string,
+  resourceKey?: string,
+  relativePath = '',
+  signal?: AbortSignal
+): Promise<{ folder: DriveFolderMeta; items: DriveItem[] }> {
+  const params = new URLSearchParams();
+  if (resourceKey) params.set('resourceKey', resourceKey);
+  const qs = params.toString();
+  const res = await fetch(
+    `/api/public/folder/${encodeURIComponent(folderId)}${qs ? `?${qs}` : ''}`,
+    { signal }
+  );
+
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+
+  const data = (await res.json()) as {
+    folder: DriveFolderMeta;
+    items: RawDriveFile[];
+  };
+
+  const items = (data.items || [])
+    .map((raw) => normalizeDriveFile(raw, relativePath))
+    .sort((a, b) => {
+      if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;
+      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+    });
+
+  return {
+    folder: {
+      ...data.folder,
+      source: 'public',
+    },
+    items,
   };
 }
 
@@ -164,16 +215,27 @@ export async function fetchFolderMetadata(
     webViewLink: data.webViewLink,
     modifiedTime: data.modifiedTime,
     resourceKey: data.resourceKey || resourceKey,
+    source: 'oauth',
   };
 }
 
 export async function listFolderChildren(
   folderId: string,
-  accessToken: string,
+  accessToken: string | null,
   relativePath = '',
   resourceKey?: string,
   signal?: AbortSignal
 ): Promise<DriveItem[]> {
+  if (!accessToken) {
+    const publicBundle = await fetchPublicFolderBundle(
+      folderId,
+      resourceKey,
+      relativePath,
+      signal
+    );
+    return publicBundle.items;
+  }
+
   const items: DriveItem[] = [];
   let pageToken: string | undefined;
 
@@ -213,6 +275,23 @@ export async function listFolderChildren(
   return items;
 }
 
+export async function loadFolderBundle(
+  folderId: string,
+  accessToken: string | null,
+  resourceKey?: string,
+  signal?: AbortSignal
+): Promise<{ folder: DriveFolderMeta; items: DriveItem[] }> {
+  if (!accessToken) {
+    return fetchPublicFolderBundle(folderId, resourceKey, '', signal);
+  }
+
+  const [folder, items] = await Promise.all([
+    fetchFolderMetadata(folderId, accessToken, resourceKey, signal),
+    listFolderChildren(folderId, accessToken, '', resourceKey, signal),
+  ]);
+  return { folder, items };
+}
+
 export interface RecursiveScanProgress {
   foldersScanned: number;
   filesFound: number;
@@ -221,7 +300,7 @@ export interface RecursiveScanProgress {
 
 export async function scanFolderRecursively(
   rootFolderId: string,
-  accessToken: string,
+  accessToken: string | null,
   options: {
     rootResourceKey?: string;
     initialPrefix?: string;
@@ -312,17 +391,98 @@ export async function scanFolderRecursively(
   return { files: allFiles, folders: allFolders };
 }
 
+async function readStreamedBlob(
+  res: Response,
+  fallbackMime: string,
+  expectedBytes: number,
+  onProgress?: (loaded: number, total: number) => void,
+  maxBytes?: number
+): Promise<{ blob: Blob; truncated: boolean }> {
+  const contentLengthHeader = res.headers.get('content-length');
+  const totalBytes = contentLengthHeader ? Number(contentLengthHeader) : expectedBytes;
+
+  if (!res.body) {
+    const blob = await res.blob();
+    const sliced = maxBytes && blob.size > maxBytes ? blob.slice(0, maxBytes) : blob;
+    onProgress?.(sliced.size, sliced.size);
+    return {
+      blob: sliced,
+      truncated:
+        (Boolean(maxBytes) && blob.size > maxBytes!) ||
+        res.headers.get('x-preview-truncated') === 'true',
+    };
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  let loaded = 0;
+  let truncated = res.headers.get('x-preview-truncated') === 'true';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+
+    if (maxBytes && loaded + value.byteLength >= maxBytes) {
+      const remaining = maxBytes - loaded;
+      if (remaining > 0) {
+        const copy = new Uint8Array(remaining);
+        copy.set(value.subarray(0, remaining));
+        chunks.push(copy);
+        loaded += remaining;
+      }
+      truncated = true;
+      await reader.cancel();
+      break;
+    }
+
+    const copy = new Uint8Array(value.byteLength);
+    copy.set(value);
+    chunks.push(copy);
+    loaded += value.byteLength;
+    onProgress?.(loaded, totalBytes > 0 ? totalBytes : loaded);
+  }
+
+  const contentType = res.headers.get('content-type') || fallbackMime || 'application/octet-stream';
+  return { blob: new Blob(chunks, { type: contentType }), truncated };
+}
+
 export async function downloadDriveFileBlob(
   item: DriveItem,
-  accessToken: string,
+  accessToken: string | null,
   exportPref: ExportFormatPreference,
   onProgress?: (loaded: number, total: number) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  overrideExportMime?: string
 ): Promise<Blob> {
-  let url: string;
-  let fallbackMime = item.effectiveMimeType;
+  const { blob } = await fetchDriveFileContent(
+    item,
+    accessToken,
+    exportPref,
+    {
+      onProgress,
+      signal,
+      overrideExportMime,
+    }
+  );
+  return blob;
+}
 
-  if (item.isGoogleNative) {
+export async function fetchDriveFileContent(
+  item: DriveItem,
+  accessToken: string | null,
+  exportPref: ExportFormatPreference,
+  options: {
+    onProgress?: (loaded: number, total: number) => void;
+    signal?: AbortSignal;
+    overrideExportMime?: string;
+    maxBytes?: number;
+  } = {}
+): Promise<{ blob: Blob; truncated: boolean }> {
+  const { onProgress, signal, overrideExportMime, maxBytes } = options;
+
+  let targetExportMime = overrideExportMime;
+  if (item.isGoogleNative && !targetExportMime) {
     const spec = getGoogleExportSpec(item.effectiveMimeType, exportPref);
     if (!spec) {
       throw new DriveApiError(
@@ -331,9 +491,47 @@ export async function downloadDriveFileBlob(
         'unsupportedExport'
       );
     }
-    const params = new URLSearchParams({ mimeType: spec.mimeType });
+    targetExportMime = spec.mimeType;
+  }
+
+  // Public proxy path (no OAuth token)
+  if (!accessToken) {
+    const params = new URLSearchParams();
+    if (item.resourceKey) params.set('resourceKey', item.resourceKey);
+    if (targetExportMime) {
+      params.set('exportMime', targetExportMime);
+      params.set('sourceMime', item.effectiveMimeType);
+    }
+    if (maxBytes) {
+      params.set('maxBytes', String(maxBytes));
+    }
+
+    const res = await fetch(
+      `/api/public/file/${encodeURIComponent(item.effectiveId)}?${params}`,
+      { signal }
+    );
+
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+
+    return readStreamedBlob(
+      res,
+      targetExportMime || item.effectiveMimeType,
+      item.size || 0,
+      onProgress,
+      maxBytes
+    );
+  }
+
+  // OAuth Drive API v3 path
+  let url: string;
+  let fallbackMime = item.effectiveMimeType;
+
+  if (item.isGoogleNative && targetExportMime) {
+    const params = new URLSearchParams({ mimeType: targetExportMime });
     url = `${DRIVE_API_BASE}/files/${encodeURIComponent(item.effectiveId)}/export?${params}`;
-    fallbackMime = spec.mimeType;
+    fallbackMime = targetExportMime;
   } else {
     const params = new URLSearchParams({
       alt: 'media',
@@ -343,8 +541,13 @@ export async function downloadDriveFileBlob(
     url = `${DRIVE_API_BASE}/files/${encodeURIComponent(item.effectiveId)}?${params}`;
   }
 
+  const headers = buildHeaders(accessToken, [{ id: item.effectiveId, key: item.resourceKey }]);
+  if (maxBytes && !item.isGoogleNative) {
+    (headers as Record<string, string>)['Range'] = `bytes=0-${maxBytes - 1}`;
+  }
+
   const res = await fetch(url, {
-    headers: buildHeaders(accessToken, [{ id: item.effectiveId, key: item.resourceKey }]),
+    headers,
     signal,
   });
 
@@ -352,33 +555,5 @@ export async function downloadDriveFileBlob(
     throw await parseErrorResponse(res);
   }
 
-  const contentLengthHeader = res.headers.get('content-length');
-  const totalBytes = contentLengthHeader
-    ? Number(contentLengthHeader)
-    : item.size || 0;
-
-  if (!res.body) {
-    const blob = await res.blob();
-    onProgress?.(blob.size, blob.size);
-    return blob;
-  }
-
-  const reader = res.body.getReader();
-  const chunks: Uint8Array<ArrayBuffer>[] = [];
-  let loaded = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      const copy = new Uint8Array(value.byteLength);
-      copy.set(value);
-      chunks.push(copy);
-      loaded += value.byteLength;
-      onProgress?.(loaded, totalBytes > 0 ? totalBytes : loaded);
-    }
-  }
-
-  const contentType = res.headers.get('content-type') || fallbackMime || 'application/octet-stream';
-  return new Blob(chunks, { type: contentType });
+  return readStreamedBlob(res, fallbackMime, item.size || 0, onProgress, maxBytes);
 }

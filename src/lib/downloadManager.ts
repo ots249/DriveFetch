@@ -36,7 +36,7 @@ export function exportManifestCsv(items: DriveItem[], folderName: string): void 
     escapeCell(item.relativePath || '/'),
     escapeCell(item.effectiveMimeType),
     String(item.size ?? ''),
-    escapeCell(item.modifiedTime || ''),
+    escapeCell(item.modifiedTime || item.modifiedDisplay || ''),
     escapeCell(item.webViewLink || `https://drive.google.com/file/d/${item.effectiveId}/view`),
   ]);
 
@@ -56,6 +56,7 @@ export function buildInitialTasks(
     const cleanRelPath = item.relativePath
       ? item.relativePath
           .split('/')
+          .filter(Boolean)
           .map((seg) => sanitizeFilename(seg))
           .join('/')
       : '';
@@ -63,7 +64,7 @@ export function buildInitialTasks(
     const zipPath = deduplicateZipPath(rawZipPath, usedPaths);
 
     return {
-      id: item.id,
+      id: `${item.id}:${zipPath}`,
       name: filename,
       zipPath,
       totalBytes: item.size || 0,
@@ -74,12 +75,37 @@ export function buildInitialTasks(
   });
 }
 
+async function writeBlobToDirectory(
+  rootHandle: FileSystemDirectoryHandle,
+  relativePath: string,
+  blob: Blob
+): Promise<void> {
+  const segments = relativePath.split('/').filter(Boolean);
+  if (segments.length === 0) return;
+
+  let currentDir = rootHandle;
+  for (let i = 0; i < segments.length - 1; i++) {
+    currentDir = await currentDir.getDirectoryHandle(segments[i], { create: true });
+  }
+
+  const fileHandle = await currentDir.getFileHandle(segments[segments.length - 1], {
+    create: true,
+  });
+  const writable = await fileHandle.createWritable();
+  try {
+    await writable.write(blob);
+  } finally {
+    await writable.close();
+  }
+}
+
 export async function runDownloadJob(params: {
   files: DriveItem[];
-  mode: 'zip' | 'individual';
+  mode: 'zip' | 'individual' | 'directory';
   archiveName: string;
-  accessToken: string;
+  accessToken: string | null;
   exportPref: ExportFormatPreference;
+  directoryHandle?: FileSystemDirectoryHandle;
   signal: AbortSignal;
   onUpdate: (state: DownloadJobState) => void;
   onAuthExpired?: () => void;
@@ -90,6 +116,7 @@ export async function runDownloadJob(params: {
     archiveName,
     accessToken,
     exportPref,
+    directoryHandle,
     signal,
     onUpdate,
     onAuthExpired,
@@ -100,10 +127,7 @@ export async function runDownloadJob(params: {
   const zip = mode === 'zip' ? new JSZip() : null;
 
   let lastEmit = 0;
-  const emit = (
-    patch: Partial<DownloadJobState>,
-    force = false
-  ) => {
+  const emit = (patch: Partial<DownloadJobState>, force = false) => {
     const now = Date.now();
     if (!force && now - lastEmit < 120) return;
     lastEmit = now;
@@ -138,8 +162,8 @@ export async function runDownloadJob(params: {
 
   emit({ phase: 'downloading', activeFileName: tasks[0]?.name || '' }, true);
 
-  // Concurrency of 3 for ZIP mode; sequential (1) for individual downloads to avoid browser popup throttling
-  const concurrency = mode === 'zip' ? 3 : 1;
+  // Concurrency of 3 for ZIP/directory mode; sequential (1) for individual downloads
+  const concurrency = mode === 'individual' ? 1 : 3;
   let nextIndex = 0;
   let abortedForAuth = false;
 
@@ -151,13 +175,12 @@ export async function runDownloadJob(params: {
 
       const task = tasks[idx];
 
-      // Skip un-exportable Google Workspace items cleanly
       if (
         task.item.isGoogleNative &&
         !getGoogleExportSpec(task.item.effectiveMimeType, exportPref)
       ) {
         task.status = 'skipped';
-        task.error = 'Google Forms, Sites, and Maps cannot be exported by the Drive API.';
+        task.error = 'Google Forms, Sites, and Maps cannot be exported directly.';
         emit({ activeFileName: task.name }, true);
         continue;
       }
@@ -185,9 +208,10 @@ export async function runDownloadJob(params: {
 
         if (mode === 'zip' && zip) {
           zip.file(task.zipPath, blob);
+        } else if (mode === 'directory' && directoryHandle) {
+          await writeBlobToDirectory(directoryHandle, task.zipPath, blob);
         } else {
           triggerBrowserDownload(blob, task.name);
-          // Slight pause between individual browser downloads so Chrome doesn't drop them
           await new Promise((resolve) => setTimeout(resolve, 350));
         }
 
@@ -256,7 +280,6 @@ export async function runDownloadJob(params: {
       const zipBlob = await zip.generateAsync(
         {
           type: 'blob',
-          // STORE (level 0) is vastly faster and uses less RAM for mixed media/PDFs/images
           compression: 'DEFLATE',
           compressionOptions: { level: 3 },
         },

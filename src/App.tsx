@@ -11,6 +11,7 @@ import {
   ExternalLink,
   FileSpreadsheet,
   FolderDown,
+  FolderInput,
   Loader2,
   Menu,
   Moon,
@@ -41,8 +42,7 @@ import {
 import {
   downloadDriveFileBlob,
   DriveApiError,
-  fetchFolderMetadata,
-  listFolderChildren,
+  loadFolderBundle,
   RecursiveScanProgress,
   scanFolderRecursively,
 } from './lib/driveApi';
@@ -63,6 +63,7 @@ import { Sidebar } from './components/Sidebar';
 import { FileTable } from './components/FileTable';
 import { DownloadPanel } from './components/DownloadPanel';
 import { GoogleSignInButton } from './components/GoogleSignInButton';
+import { PreviewModal } from './components/PreviewModal';
 
 const RECENT_STORAGE_KEY = 'drivefetch_recent_folders_v1';
 const THEME_STORAGE_KEY = 'drivefetch_theme_v1';
@@ -107,7 +108,7 @@ export default function App() {
     }
   }, [darkMode]);
 
-  // Auth state (access token is kept strictly in memory via driveAuth.ts)
+  // Auth state (optional for public folders, required for private/shared folders)
   const [user, setUser] = useState<User | null>(null);
   const [hasToken, setHasToken] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
@@ -130,13 +131,17 @@ export default function App() {
   const [isScanningRecursive, setIsScanningRecursive] = useState(false);
   const [scanProgress, setScanProgress] = useState<RecursiveScanProgress | null>(null);
   const [folderError, setFolderError] = useState<string | null>(null);
+  const [folderRequiresAuth, setFolderRequiresAuth] = useState(false);
 
-  // Filters & sorting
+  // Filters, sorting & selection (supports selecting both files and subfolders)
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<FileCategory>('all');
   const [sortField, setSortField] = useState<SortField>('name');
   const [sortDirection, setSortDirection] = useState<SortDirection>('asc');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+
+  // Preview modal state
+  const [previewItem, setPreviewItem] = useState<DriveItem | null>(null);
 
   // Preferences & recent history (no tokens stored)
   const [exportPref, setExportPref] = useState<ExportFormatPreference>(() => {
@@ -153,12 +158,13 @@ export default function App() {
   const [activeSingleDownloadIds, setActiveSingleDownloadIds] = useState<Set<string>>(new Set());
   const [copiedLinks, setCopiedLinks] = useState(false);
 
-  // Toast / transient error notice
+  // Transient notice
   const [notice, setNotice] = useState<string | null>(null);
 
   const loadAbortRef = useRef<AbortController | null>(null);
   const scanAbortRef = useRef<AbortController | null>(null);
   const downloadAbortRef = useRef<AbortController | null>(null);
+  const didInitialAutoLoad = useRef(false);
 
   useEffect(() => {
     try {
@@ -186,7 +192,7 @@ export default function App() {
     setNotice(msg);
     setTimeout(() => {
       setNotice((prev) => (prev === msg ? null : prev));
-    }, 4000);
+    }, 4500);
   }, []);
 
   const saveRecentFolder = useCallback((meta: DriveFolderMeta, fileCount?: number) => {
@@ -232,16 +238,13 @@ export default function App() {
       folderId: string,
       options: {
         resourceKey?: string;
-        tokenOverride?: string;
+        tokenOverride?: string | null;
         breadcrumbTrail?: BreadcrumbNode[];
         recordRecent?: boolean;
       } = {}
     ) => {
-      const token = options.tokenOverride || getAccessToken();
-      if (!token) {
-        setHasToken(false);
-        return;
-      }
+      const token =
+        options.tokenOverride !== undefined ? options.tokenOverride : getAccessToken();
 
       loadAbortRef.current?.abort();
       scanAbortRef.current?.abort();
@@ -252,6 +255,7 @@ export default function App() {
       setIsScanningRecursive(false);
       setScanProgress(null);
       setFolderError(null);
+      setFolderRequiresAuth(false);
       setUrlError(null);
       setSelectedIds(new Set());
       setRecursiveFiles(null);
@@ -259,35 +263,40 @@ export default function App() {
       setViewScope('current');
       setCategoryFilter('all');
       setSearchQuery('');
+      setPreviewItem(null);
 
       try {
-        const [meta, children] = await Promise.all([
-          fetchFolderMetadata(folderId, token, options.resourceKey, controller.signal),
-          listFolderChildren(folderId, token, '', options.resourceKey, controller.signal),
-        ]);
+        const { folder, items } = await loadFolderBundle(
+          folderId,
+          token,
+          options.resourceKey,
+          controller.signal
+        );
 
         if (controller.signal.aborted) return;
 
-        setActiveFolder(meta);
-        setCurrentItems(children);
+        setActiveFolder(folder);
+        setCurrentItems(items);
 
         if (options.breadcrumbTrail) {
           setBreadcrumbs(options.breadcrumbTrail);
         } else {
-          setBreadcrumbs([{ id: meta.id, name: meta.name, resourceKey: meta.resourceKey }]);
+          setBreadcrumbs([{ id: folder.id, name: folder.name, resourceKey: folder.resourceKey }]);
         }
 
         if (options.recordRecent !== false) {
-          saveRecentFolder(meta, children.filter((i) => !i.isFolder).length);
+          saveRecentFolder(folder, items.filter((i) => !i.isFolder).length);
         }
       } catch (err: unknown) {
         if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
           return;
         }
-        if (err instanceof DriveApiError && err.status === 401) {
+        if (err instanceof DriveApiError && err.status === 401 && token) {
           handleAuthExpired();
           return;
         }
+        const requiresAuth = err instanceof DriveApiError ? Boolean(err.requiresAuth) : false;
+        setFolderRequiresAuth(requiresAuth);
         setFolderError(
           err instanceof Error ? err.message : 'Unable to load this Google Drive folder.'
         );
@@ -300,8 +309,21 @@ export default function App() {
     [handleAuthExpired, saveRecentFolder]
   );
 
+  // Automatically load the pre-filled public folder on first mount
+  useEffect(() => {
+    if (didInitialAutoLoad.current) return;
+    didInitialAutoLoad.current = true;
+    const parsed = parseDriveFolderUrl(DEFAULT_FOLDER_URL);
+    if (parsed) {
+      void loadFolderById(parsed.folderId, {
+        resourceKey: parsed.resourceKey,
+        tokenOverride: null,
+      });
+    }
+  }, [loadFolderById]);
+
   const handleSignIn = useCallback(
-    async (autoLoadUrl?: string) => {
+    async (reloadUrl?: string) => {
       setIsLoggingIn(true);
       setAuthError(null);
       try {
@@ -309,7 +331,7 @@ export default function App() {
         setUser(signedInUser);
         setHasToken(true);
 
-        const target = autoLoadUrl ?? urlInput;
+        const target = reloadUrl ?? urlInput;
         const parsed = parseDriveFolderUrl(target);
         if (parsed) {
           await loadFolderById(parsed.folderId, {
@@ -340,14 +362,18 @@ export default function App() {
     await logout();
     setUser(null);
     setHasToken(false);
-    setActiveFolder(null);
-    setCurrentItems([]);
-    setRecursiveFiles(null);
-    setBreadcrumbs([]);
-    setSelectedIds(new Set());
     setDownloadJob(null);
     setFolderError(null);
-  }, []);
+    // Re-attempt loading current folder in public mode if one is open
+    if (activeFolder) {
+      void loadFolderById(activeFolder.id, {
+        resourceKey: activeFolder.resourceKey,
+        tokenOverride: null,
+        breadcrumbTrail: breadcrumbs,
+        recordRecent: false,
+      });
+    }
+  }, [activeFolder, breadcrumbs, loadFolderById]);
 
   const handleLoadUrl = useCallback(
     (rawUrl: string) => {
@@ -359,17 +385,12 @@ export default function App() {
       setUrlError(null);
       setUrlInput(rawUrl.trim());
 
-      if (!getAccessToken()) {
-        void handleSignIn(rawUrl.trim());
-        return;
-      }
-
       void loadFolderById(parsed.folderId, {
         resourceKey: parsed.resourceKey,
         recordRecent: true,
       });
     },
-    [handleSignIn, loadFolderById]
+    [loadFolderById]
   );
 
   const handleOpenSubfolder = useCallback(
@@ -415,10 +436,6 @@ export default function App() {
       if (recursiveFiles !== null || !activeFolder) return;
 
       const token = getAccessToken();
-      if (!token) {
-        handleAuthExpired();
-        return;
-      }
 
       scanAbortRef.current?.abort();
       const controller = new AbortController();
@@ -443,7 +460,7 @@ export default function App() {
           setViewScope('current');
           return;
         }
-        if (err instanceof DriveApiError && err.status === 401) {
+        if (err instanceof DriveApiError && err.status === 401 && token) {
           handleAuthExpired();
           return;
         }
@@ -514,7 +531,6 @@ export default function App() {
 
     const dir = sortDirection === 'asc' ? 1 : -1;
     return [...filtered].sort((a, b) => {
-      // Always keep folders grouped at top in current view
       if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;
 
       switch (sortField) {
@@ -536,6 +552,11 @@ export default function App() {
       }
     });
   }, [activeScopeItems, categoryFilter, searchQuery, sortDirection, sortField]);
+
+  const visibleFiles = useMemo(
+    () => visibleItems.filter((i) => !i.isFolder),
+    [visibleItems]
+  );
 
   const handleSort = useCallback(
     (field: SortField) => {
@@ -562,40 +583,47 @@ export default function App() {
   }, []);
 
   const handleToggleSelectAllVisible = useCallback(() => {
-    const visibleFileIds = visibleItems.filter((i) => !i.isFolder).map((i) => i.id);
-    if (visibleFileIds.length === 0) return;
+    const visibleAllIds = visibleItems.map((i) => i.id);
+    if (visibleAllIds.length === 0) return;
 
     setSelectedIds((prev) => {
-      const allSelected = visibleFileIds.every((id) => prev.has(id));
+      const allSelected = visibleAllIds.every((id) => prev.has(id));
       const next = new Set(prev);
       if (allSelected) {
-        for (const id of visibleFileIds) next.delete(id);
+        for (const id of visibleAllIds) next.delete(id);
       } else {
-        for (const id of visibleFileIds) next.add(id);
+        for (const id of visibleAllIds) next.add(id);
       }
       return next;
     });
   }, [visibleItems]);
 
-  // Metrics
-  const totalScopeSize = useMemo(
-    () => activeScopeFiles.reduce((acc, f) => acc + (f.size || 0), 0),
-    [activeScopeFiles]
-  );
-
+  // Selected files & selected folders
   const selectedFiles = useMemo(
     () => activeScopeFiles.filter((f) => selectedIds.has(f.id)),
     [activeScopeFiles, selectedIds]
   );
 
-  const targetFilesForDownload = useMemo(() => {
+  const selectedFolders = useMemo(
+    () => activeScopeItems.filter((i) => i.isFolder && selectedIds.has(i.id)),
+    [activeScopeItems, selectedIds]
+  );
+
+  const totalSelectedCount = selectedFiles.length + selectedFolders.length;
+
+  const totalScopeSize = useMemo(
+    () => activeScopeFiles.reduce((acc, f) => acc + (f.size || 0), 0),
+    [activeScopeFiles]
+  );
+
+  const targetFilesForDirectActions = useMemo(() => {
     if (selectedFiles.length > 0) return selectedFiles;
-    return visibleItems.filter((i) => !i.isFolder);
-  }, [selectedFiles, visibleItems]);
+    return visibleFiles;
+  }, [selectedFiles, visibleFiles]);
 
   const targetDownloadBytes = useMemo(
-    () => targetFilesForDownload.reduce((acc, f) => acc + (f.size || 0), 0),
-    [targetFilesForDownload]
+    () => targetFilesForDirectActions.reduce((acc, f) => acc + (f.size || 0), 0),
+    [targetFilesForDirectActions]
   );
 
   const isJobRunning =
@@ -605,10 +633,6 @@ export default function App() {
   const handleDownloadSingleFile = useCallback(
     async (file: DriveItem) => {
       const token = getAccessToken();
-      if (!token) {
-        handleAuthExpired();
-        return;
-      }
 
       setActiveSingleDownloadIds((prev) => new Set(prev).add(file.id));
       try {
@@ -616,7 +640,7 @@ export default function App() {
         const filename = getDownloadFilename(file, exportPref);
         triggerBrowserDownload(blob, filename);
       } catch (err: unknown) {
-        if (err instanceof DriveApiError && err.status === 401) {
+        if (err instanceof DriveApiError && err.status === 401 && token) {
           handleAuthExpired();
           return;
         }
@@ -634,14 +658,15 @@ export default function App() {
     [exportPref, handleAuthExpired, showNotice]
   );
 
-  // Start batch ZIP or individual download
+  // Start batch ZIP, individual, or directory save job
   const startBatchDownload = useCallback(
-    async (files: DriveItem[], mode: 'zip' | 'individual', archiveName?: string) => {
+    async (
+      files: DriveItem[],
+      mode: 'zip' | 'individual' | 'directory',
+      archiveName?: string,
+      directoryHandle?: FileSystemDirectoryHandle
+    ) => {
       const token = getAccessToken();
-      if (!token) {
-        handleAuthExpired();
-        return;
-      }
       if (files.length === 0) {
         showNotice('No downloadable files in the current selection.');
         return;
@@ -654,96 +679,201 @@ export default function App() {
       await runDownloadJob({
         files,
         mode,
-        archiveName: archiveName || activeFolder?.name || 'google-drive-folder',
+        archiveName:
+          archiveName ||
+          directoryHandle?.name ||
+          activeFolder?.name ||
+          'google-drive-folder',
         accessToken: token,
         exportPref,
+        directoryHandle,
         signal: controller.signal,
         onUpdate: (state) => setDownloadJob(state),
-        onAuthExpired: handleAuthExpired,
+        onAuthExpired: token ? handleAuthExpired : undefined,
       });
     },
     [activeFolder?.name, exportPref, handleAuthExpired, showNotice]
   );
 
-  // Primary "Download ZIP" — if user has nothing selected in current view and there are subfolders, offer full recursive ZIP!
-  const handlePrimaryDownloadZip = useCallback(async () => {
-    if (!activeFolder) return;
+  // Resolves current selection (including selected subfolders!) or full folder into a flat list of DriveItems with relativePath
+  const resolveFilesForBatchAction = useCallback(async (): Promise<{
+    files: DriveItem[];
+    archiveName: string;
+  } | null> => {
+    if (!activeFolder) return null;
     const token = getAccessToken();
-    if (!token) {
-      handleAuthExpired();
-      return;
-    }
 
-    // If user explicitly selected files, or filtered/searched, or already in recursive mode, download those files directly
-    if (
-      selectedFiles.length > 0 ||
-      viewScope === 'recursive' ||
-      categoryFilter !== 'all' ||
-      searchQuery.trim().length > 0 ||
-      subfolderCount === 0
-    ) {
-      await startBatchDownload(targetFilesForDownload, 'zip', activeFolder.name);
-      return;
-    }
-
-    // Otherwise, current folder has subfolders — scan recursively so the entire folder downloads!
-    scanAbortRef.current?.abort();
-    const scanController = new AbortController();
-    scanAbortRef.current = scanController;
-
-    setIsScanningRecursive(true);
-    setScanProgress({ foldersScanned: 0, filesFound: 0, currentFolder: activeFolder.name });
-
-    try {
-      const result = await scanFolderRecursively(activeFolder.id, token, {
-        rootResourceKey: activeFolder.resourceKey,
-        signal: scanController.signal,
-        onProgress: (p) => setScanProgress({ ...p }),
-      });
-
-      if (scanController.signal.aborted) return;
-      setRecursiveFiles(result.files);
-      setRecursiveFolderCount(result.folders.length);
-      setIsScanningRecursive(false);
-
-      if (result.files.length === 0) {
-        showNotice('No downloadable files found inside this folder or its subfolders.');
-        return;
+    // Case 1: User selected specific folders and/or files
+    if (totalSelectedCount > 0) {
+      if (selectedFolders.length === 0) {
+        return {
+          files: selectedFiles,
+          archiveName: activeFolder.name,
+        };
       }
 
-      await startBatchDownload(result.files, 'zip', activeFolder.name);
-    } catch (err: unknown) {
-      setIsScanningRecursive(false);
-      if (scanController.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
-        return;
+      scanAbortRef.current?.abort();
+      const scanController = new AbortController();
+      scanAbortRef.current = scanController;
+      setIsScanningRecursive(true);
+
+      const collected: DriveItem[] = [...selectedFiles];
+
+      try {
+        for (const folder of selectedFolders) {
+          if (scanController.signal.aborted) return null;
+          setScanProgress({
+            foldersScanned: 0,
+            filesFound: collected.length,
+            currentFolder: folder.name,
+          });
+          const res = await scanFolderRecursively(folder.effectiveId, token, {
+            rootResourceKey: folder.resourceKey,
+            initialPrefix: folder.name,
+            signal: scanController.signal,
+            onProgress: (p) =>
+              setScanProgress({
+                ...p,
+                filesFound: collected.length + p.filesFound,
+              }),
+          });
+          collected.push(...res.files);
+        }
+        setIsScanningRecursive(false);
+
+        const archiveName =
+          selectedFolders.length === 1 && selectedFiles.length === 0
+            ? selectedFolders[0].name
+            : activeFolder.name;
+
+        return { files: collected, archiveName };
+      } catch (err: unknown) {
+        setIsScanningRecursive(false);
+        if (scanController.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          return null;
+        }
+        if (err instanceof DriveApiError && err.status === 401 && token) {
+          handleAuthExpired();
+          return null;
+        }
+        showNotice(err instanceof Error ? err.message : 'Could not scan selected folders.');
+        return null;
       }
-      if (err instanceof DriveApiError && err.status === 401) {
-        handleAuthExpired();
-        return;
-      }
-      showNotice(err instanceof Error ? err.message : 'Could not scan subfolders for ZIP.');
     }
+
+    // Case 2: No explicit selection; if in current level and there are subfolders (and no filter), scan entire folder
+    const hasFilters = categoryFilter !== 'all' || searchQuery.trim().length > 0;
+    if (viewScope === 'current' && subfolderCount > 0 && !hasFilters) {
+      scanAbortRef.current?.abort();
+      const scanController = new AbortController();
+      scanAbortRef.current = scanController;
+
+      setIsScanningRecursive(true);
+      setScanProgress({ foldersScanned: 0, filesFound: 0, currentFolder: activeFolder.name });
+
+      try {
+        const result = await scanFolderRecursively(activeFolder.id, token, {
+          rootResourceKey: activeFolder.resourceKey,
+          signal: scanController.signal,
+          onProgress: (p) => setScanProgress({ ...p }),
+        });
+
+        if (scanController.signal.aborted) return null;
+        setRecursiveFiles(result.files);
+        setRecursiveFolderCount(result.folders.length);
+        setIsScanningRecursive(false);
+
+        return { files: result.files, archiveName: activeFolder.name };
+      } catch (err: unknown) {
+        setIsScanningRecursive(false);
+        if (scanController.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          return null;
+        }
+        if (err instanceof DriveApiError && err.status === 401 && token) {
+          handleAuthExpired();
+          return null;
+        }
+        showNotice(err instanceof Error ? err.message : 'Could not scan subfolders.');
+        return null;
+      }
+    }
+
+    // Case 3: Current visible files (recursive view or filtered view or flat folder)
+    return { files: visibleFiles, archiveName: activeFolder.name };
   }, [
     activeFolder,
     categoryFilter,
     handleAuthExpired,
     searchQuery,
-    selectedFiles.length,
+    selectedFiles,
+    selectedFolders,
     showNotice,
-    startBatchDownload,
     subfolderCount,
-    targetFilesForDownload,
+    totalSelectedCount,
     viewScope,
+    visibleFiles,
   ]);
+
+  const handlePrimaryDownloadZip = useCallback(async () => {
+    const resolved = await resolveFilesForBatchAction();
+    if (!resolved) return;
+    if (resolved.files.length === 0) {
+      showNotice('No downloadable files found in the selected scope.');
+      return;
+    }
+    await startBatchDownload(resolved.files, 'zip', resolved.archiveName);
+  }, [resolveFilesForBatchAction, showNotice, startBatchDownload]);
+
+  const handleBatchIndividualDownload = useCallback(async () => {
+    const resolved = await resolveFilesForBatchAction();
+    if (!resolved) return;
+    if (resolved.files.length === 0) {
+      showNotice('No downloadable files found in the selected scope.');
+      return;
+    }
+    await startBatchDownload(resolved.files, 'individual', resolved.archiveName);
+  }, [resolveFilesForBatchAction, showNotice, startBatchDownload]);
+
+  // Save directly into a user-chosen local folder via File System Access API
+  const handleSaveToLocalFolder = useCallback(async () => {
+    const picker = (window as unknown as {
+      showDirectoryPicker?: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
+    }).showDirectoryPicker;
+
+    if (typeof picker !== 'function') {
+      showNotice(
+        'Direct destination folder selection is only supported in Chromium desktop browsers (Chrome/Edge). Use Download ZIP to preserve folders.'
+      );
+      return;
+    }
+
+    let dirHandle: FileSystemDirectoryHandle;
+    try {
+      dirHandle = await picker({ mode: 'readwrite' });
+    } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      showNotice(
+        'Cannot open local folder picker in this embedded view. Use Download ZIP to save the full folder tree.'
+      );
+      return;
+    }
+
+    const resolved = await resolveFilesForBatchAction();
+    if (!resolved) return;
+    if (resolved.files.length === 0) {
+      showNotice('No downloadable files found in the selected scope.');
+      return;
+    }
+
+    await startBatchDownload(resolved.files, 'directory', dirHandle.name, dirHandle);
+  }, [resolveFilesForBatchAction, showNotice, startBatchDownload]);
 
   // Download a specific subfolder recursively as ZIP
   const handleDownloadSubfolderZip = useCallback(
     async (folder: DriveItem) => {
       const token = getAccessToken();
-      if (!token) {
-        handleAuthExpired();
-        return;
-      }
 
       scanAbortRef.current?.abort();
       const scanController = new AbortController();
@@ -771,7 +901,7 @@ export default function App() {
       } catch (err: unknown) {
         setIsScanningRecursive(false);
         if (err instanceof DOMException && err.name === 'AbortError') return;
-        if (err instanceof DriveApiError && err.status === 401) {
+        if (err instanceof DriveApiError && err.status === 401 && token) {
           handleAuthExpired();
           return;
         }
@@ -784,7 +914,7 @@ export default function App() {
   );
 
   const handleCopyLinks = useCallback(async () => {
-    const files = targetFilesForDownload;
+    const files = targetFilesForDirectActions;
     if (files.length === 0) return;
     const text = files
       .map(
@@ -801,21 +931,32 @@ export default function App() {
     } catch {
       showNotice('Could not copy to clipboard in this browser context.');
     }
-  }, [showNotice, targetFilesForDownload]);
+  }, [showNotice, targetFilesForDirectActions]);
 
-  const parsedPreview = useMemo(() => parseDriveFolderUrl(urlInput), [urlInput]);
   const hasActiveFilters = categoryFilter !== 'all' || searchQuery.trim().length > 0;
   const showLargeZipWarning = targetDownloadBytes > LARGE_ZIP_WARNING_BYTES;
 
-  const primaryZipLabel = useMemo(() => {
+  const selectionSummaryText = useMemo(() => {
+    if (totalSelectedCount === 0) return '0';
+    const parts: string[] = [];
+    if (selectedFolders.length > 0) {
+      parts.push(`${selectedFolders.length} folder${selectedFolders.length === 1 ? '' : 's'}`);
+    }
     if (selectedFiles.length > 0) {
-      return `Download ZIP (${selectedFiles.length})`;
+      parts.push(`${selectedFiles.length} file${selectedFiles.length === 1 ? '' : 's'}`);
+    }
+    return parts.join(', ');
+  }, [selectedFiles.length, selectedFolders.length, totalSelectedCount]);
+
+  const primaryZipLabel = useMemo(() => {
+    if (totalSelectedCount > 0) {
+      return `Download ZIP (${totalSelectedCount})`;
     }
     if (viewScope === 'current' && subfolderCount > 0 && !hasActiveFilters) {
       return 'Download full folder ZIP';
     }
-    return `Download ZIP (${targetFilesForDownload.length})`;
-  }, [hasActiveFilters, selectedFiles.length, subfolderCount, targetFilesForDownload.length, viewScope]);
+    return `Download ZIP (${visibleFiles.length})`;
+  }, [hasActiveFilters, subfolderCount, totalSelectedCount, viewScope, visibleFiles.length]);
 
   return (
     <div className="min-h-screen flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
@@ -843,11 +984,7 @@ export default function App() {
         activeFolderId={activeFolder?.id ?? null}
         onSelectRecent={(folder) => {
           setUrlInput(folder.url);
-          if (!getAccessToken()) {
-            void handleSignIn(folder.url);
-          } else {
-            void loadFolderById(folder.id, { resourceKey: folder.resourceKey });
-          }
+          void loadFolderById(folder.id, { resourceKey: folder.resourceKey });
         }}
         onRemoveRecent={handleRemoveRecent}
         mobileOpen={mobileMenuOpen}
@@ -916,7 +1053,7 @@ export default function App() {
               {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
 
-            {hasToken && activeFolder && (
+            {activeFolder && (
               <button
                 type="button"
                 disabled={
@@ -959,456 +1096,407 @@ export default function App() {
             </div>
           )}
 
-          {/* Unauthenticated Onboarding State */}
-          {!hasToken ? (
-            <div className="py-10 lg:py-16 max-w-2xl mx-auto space-y-8">
-              <div className="space-y-3">
-                <p className="text-xs font-medium text-blue-700 dark:text-blue-400">
-                  Google Drive Folder Downloader
-                </p>
-                <h1 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 dark:text-slate-100 [text-wrap:balance]">
-                  Download Google Drive folders as clean ZIP archives
-                </h1>
-                <p className="text-[15px] text-slate-600 dark:text-slate-400 leading-relaxed max-w-xl">
-                  Connect your Google account with read-only access to inspect folder trees,
-                  filter files, export Google Docs, and download everything directly in your
-                  browser.
-                </p>
-              </div>
-
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-6 space-y-5">
-                <div className="space-y-2">
-                  <label
-                    htmlFor="hero-folder-url"
-                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
-                  >
-                    Target folder link
-                  </label>
-                  <input
-                    id="hero-folder-url"
-                    type="text"
-                    value={urlInput}
-                    onChange={(e) => {
-                      setUrlInput(e.target.value);
-                      if (urlError) setUrlError(null);
-                    }}
-                    placeholder="https://drive.google.com/drive/folders/..."
-                    spellCheck={false}
-                    className="w-full px-3.5 py-2.5 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md text-slate-900 dark:text-slate-100 font-mono focus:outline-none focus:border-blue-600 dark:focus:border-blue-400 focus:ring-2 focus:ring-blue-600/15 transition-colors"
-                  />
-                  {parsedPreview ? (
-                    <p className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2">
-                      <span>Detected folder ID</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono text-slate-700 dark:text-slate-300 break-all">
-                        {parsedPreview.folderId}
-                      </span>
-                    </p>
-                  ) : (
-                    <p className="text-xs text-amber-600 dark:text-amber-400">
-                      Paste a valid Google Drive folder URL (desktop or mobile) or folder ID.
-                    </p>
-                  )}
-                </div>
-
-                {authError && (
-                  <div className="flex items-start gap-2 text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200/70 dark:border-red-900/60 rounded-md px-3 py-2.5">
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                    <span>{authError}</span>
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center gap-4 pt-1">
-                  <GoogleSignInButton
-                    onClick={() => void handleSignIn(urlInput)}
-                    disabled={isLoggingIn}
-                    label={
-                      isLoggingIn
-                        ? 'Connecting to Google Drive...'
-                        : 'Sign in with Google to load folder'
-                    }
-                  />
-                  <span className="text-xs text-slate-500 dark:text-slate-400">
-                    Read-only access · Token stays in memory
-                  </span>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 pt-2 border-t border-slate-200 dark:border-slate-800 text-xs">
-                <div className="space-y-1">
-                  <p className="font-medium text-slate-900 dark:text-slate-100">
-                    Preserves folder structure
-                  </p>
-                  <p className="text-slate-500 dark:text-slate-400 leading-relaxed">
-                    Recursively scans nested subfolders and writes the exact directory tree into
-                    your ZIP archive.
-                  </p>
-                </div>
-                <div className="space-y-1">
-                  <p className="font-medium text-slate-900 dark:text-slate-100">
-                    Auto-exports Google Docs
-                  </p>
-                  <p className="text-slate-500 dark:text-slate-400 leading-relaxed">
-                    Converts Docs, Sheets, and Slides to Office formats or PDF automatically
-                    during download.
-                  </p>
-                </div>
-                <div className="space-y-1">
-                  <p className="font-medium text-slate-900 dark:text-slate-100">
-                    Direct browser transfer
-                  </p>
-                  <p className="text-slate-500 dark:text-slate-400 leading-relaxed">
-                    Files stream directly from Google Drive to your device with live progress and
-                    cancel control.
-                  </p>
-                </div>
-              </div>
+          {/* Auth Error Banner */}
+          {authError && (
+            <div className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs bg-red-50 dark:bg-red-950/40 border border-red-200/70 dark:border-red-900/60 rounded-lg text-red-700 dark:text-red-300">
+              <span className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                {authError}
+              </span>
+              <button
+                type="button"
+                onClick={() => setAuthError(null)}
+                aria-label="Dismiss auth error"
+                className="p-1 hover:opacity-70 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
-          ) : (
-            <>
-              {/* Folder Header + Flat Summary Strip */}
-              {activeFolder && (
-                <section className="space-y-4">
-                  <div className="flex flex-wrap items-start justify-between gap-4">
-                    <div className="min-w-0 space-y-1">
-                      <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100 truncate">
-                        {activeFolder.name}
-                      </h1>
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
-                        <span className="font-mono">{activeFolder.id}</span>
-                        {activeFolder.webViewLink && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <a
-                              href={activeFolder.webViewLink}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-400 hover:underline"
-                            >
-                              Open in Drive
-                              <ExternalLink className="w-3 h-3" />
-                            </a>
-                          </>
-                        )}
-                      </div>
-                    </div>
+          )}
 
-                    <button
-                      type="button"
-                      disabled={isLoadingFolder || isScanningRecursive}
-                      onClick={() =>
-                        void loadFolderById(activeFolder.id, {
-                          resourceKey: activeFolder.resourceKey,
-                          breadcrumbTrail: breadcrumbs,
-                          recordRecent: false,
-                        })
-                      }
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md transition-colors disabled:opacity-50 whitespace-nowrap cursor-pointer"
-                    >
-                      <RefreshCw
-                        className={`w-3.5 h-3.5 ${isLoadingFolder ? 'animate-spin' : ''}`}
-                      />
-                      Refresh
-                    </button>
-                  </div>
-
-                  {/* 4-column hairline KPI strip */}
-                  <div className="grid grid-cols-2 md:grid-cols-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg divide-y md:divide-y-0 md:divide-x divide-slate-200 dark:divide-slate-800">
-                    <div className="px-4 py-3">
-                      <p className="text-xs text-slate-500 dark:text-slate-400">
-                        {viewScope === 'recursive' ? 'Total nested files' : 'Files in view'}
-                      </p>
-                      <p className="mt-1 text-lg font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                        {activeScopeFiles.length}
-                      </p>
-                    </div>
-                    <div className="px-4 py-3">
-                      <p className="text-xs text-slate-500 dark:text-slate-400">Known size</p>
-                      <p className="mt-1 text-lg font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                        {formatBytes(totalScopeSize)}
-                      </p>
-                    </div>
-                    <div className="px-4 py-3">
-                      <p className="text-xs text-slate-500 dark:text-slate-400">Subfolders</p>
-                      <p className="mt-1 text-lg font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                        {subfolderCount}
-                      </p>
-                    </div>
-                    <div className="px-4 py-3">
-                      <p className="text-xs text-slate-500 dark:text-slate-400">Selected</p>
-                      <p className="mt-1 text-lg font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                        {selectedFiles.length}
-                        {selectedFiles.length > 0 && (
-                          <span className="ml-2 text-xs font-normal text-slate-500 dark:text-slate-400">
-                            {formatBytes(
-                              selectedFiles.reduce((acc, f) => acc + (f.size || 0), 0)
-                            )}
-                          </span>
-                        )}
-                      </p>
-                    </div>
-                  </div>
-                </section>
-              )}
-
-              {/* Folder Error State */}
-              {folderError && (
-                <div className="bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900/60 rounded-lg p-5 flex items-start gap-3">
-                  <AlertCircle className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
-                  <div className="space-y-2 min-w-0">
-                    <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                      Could not load folder
-                    </p>
-                    <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                      {folderError}
-                    </p>
-                    <div className="flex flex-wrap items-center gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => handleLoadUrl(urlInput)}
-                        className="px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors cursor-pointer"
-                      >
-                        Try again
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleSignIn(urlInput)}
-                        className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md transition-colors cursor-pointer"
-                      >
-                        Switch Google account
-                      </button>
-                    </div>
+          {/* Folder Header + Flat Summary Strip */}
+          {activeFolder && (
+            <section className="space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="min-w-0 space-y-1">
+                  <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100 truncate">
+                    {activeFolder.name}
+                  </h1>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+                    <span>
+                      {activeFolder.source === 'public' ? 'Public link access' : 'Google account access'}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono">{activeFolder.id}</span>
+                    {activeFolder.webViewLink && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <a
+                          href={activeFolder.webViewLink}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-400 hover:underline"
+                        >
+                          Open in Drive
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </>
+                    )}
                   </div>
                 </div>
-              )}
 
-              {/* Empty Signed-In State (no folder loaded yet) */}
-              {!activeFolder && !isLoadingFolder && !folderError && (
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-6 py-16 text-center space-y-3">
-                  <FolderDown className="w-7 h-7 text-slate-400 mx-auto" />
-                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                    Ready to load a Google Drive folder
+                <button
+                  type="button"
+                  disabled={isLoadingFolder || isScanningRecursive}
+                  onClick={() =>
+                    void loadFolderById(activeFolder.id, {
+                      resourceKey: activeFolder.resourceKey,
+                      breadcrumbTrail: breadcrumbs,
+                      recordRecent: false,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md transition-colors disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${isLoadingFolder ? 'animate-spin' : ''}`}
+                  />
+                  Refresh
+                </button>
+              </div>
+
+              {/* 4-column hairline KPI strip */}
+              <div className="grid grid-cols-2 md:grid-cols-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg divide-y md:divide-y-0 md:divide-x divide-slate-200 dark:divide-slate-800">
+                <div className="px-4 py-3">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {viewScope === 'recursive' ? 'Total nested files' : 'Files in view'}
                   </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
-                    Paste any Google Drive folder link in the sidebar or load the pre-filled link
-                    below.
+                  <p className="mt-1 text-lg font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                    {activeScopeFiles.length}
                   </p>
+                </div>
+                <div className="px-4 py-3">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">Known size</p>
+                  <p className="mt-1 text-lg font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                    {totalScopeSize > 0
+                      ? formatBytes(totalScopeSize)
+                      : activeFolder.source === 'public' && activeScopeFiles.length > 0
+                        ? 'Public stream'
+                        : '—'}
+                  </p>
+                </div>
+                <div className="px-4 py-3">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">Subfolders</p>
+                  <p className="mt-1 text-lg font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                    {subfolderCount}
+                  </p>
+                </div>
+                <div className="px-4 py-3">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">Selected</p>
+                  <p className="mt-1 text-base font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100 truncate">
+                    {selectionSummaryText}
+                  </p>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* Folder Error State (including Private Folder Sign-In Prompt) */}
+          {folderError && (
+            <div className="bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900/60 rounded-lg p-5 flex items-start gap-3">
+              <AlertCircle className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+              <div className="space-y-2.5 min-w-0">
+                <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                  {folderRequiresAuth ? 'Sign in required for this folder' : 'Could not load folder'}
+                </p>
+                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                  {folderError}
+                </p>
+                <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                  {folderRequiresAuth || !hasToken ? (
+                    <GoogleSignInButton
+                      onClick={() => void handleSignIn(urlInput)}
+                      disabled={isLoggingIn}
+                      label={isLoggingIn ? 'Signing in...' : 'Sign in with Google'}
+                    />
+                  ) : null}
                   <button
                     type="button"
                     onClick={() => handleLoadUrl(urlInput)}
-                    className="mt-1 px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors cursor-pointer"
+                    className="px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md transition-colors cursor-pointer"
                   >
-                    Load folder
+                    Try again
                   </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Empty State if no folder loaded and not loading */}
+          {!activeFolder && !isLoadingFolder && !folderError && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-6 py-16 text-center space-y-3">
+              <FolderDown className="w-7 h-7 text-slate-400 mx-auto" />
+              <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                Paste any Google Drive folder link
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                Public folders load immediately without sign-in. Sign in with Google anytime to
+                access private or shared folders.
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => handleLoadUrl(urlInput)}
+                  className="px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors cursor-pointer"
+                >
+                  Load folder
+                </button>
+                {!hasToken && (
+                  <GoogleSignInButton
+                    onClick={() => void handleSignIn(urlInput)}
+                    disabled={isLoggingIn}
+                    label="Sign in with Google"
+                  />
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Recursive Scan Progress Banner */}
+          {isScanningRecursive && scanProgress && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Loader2 className="w-4 h-4 text-blue-600 dark:text-blue-400 animate-spin shrink-0" />
+                <div className="min-w-0 text-xs">
+                  <p className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                    Scanning subfolders: {scanProgress.currentFolder}
+                  </p>
+                  <p className="text-slate-500 dark:text-slate-400 font-mono tabular-nums mt-0.5">
+                    {scanProgress.foldersScanned} folders scanned · {scanProgress.filesFound} files
+                    found
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => scanAbortRef.current?.abort()}
+                className="px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors cursor-pointer"
+              >
+                Stop scan
+              </button>
+            </div>
+          )}
+
+          {/* Active Download Job Panel */}
+          {downloadJob && (
+            <DownloadPanel
+              job={downloadJob}
+              onCancel={() => downloadAbortRef.current?.abort()}
+              onDismiss={() => setDownloadJob(null)}
+              onRetryFailed={(failedItems) =>
+                void startBatchDownload(
+                  failedItems,
+                  downloadJob.mode === 'directory' ? 'zip' : downloadJob.mode,
+                  `${downloadJob.archiveName}-retry`
+                )
+              }
+            />
+          )}
+
+          {/* Toolbar & File Table */}
+          {(activeFolder || isLoadingFolder) && (
+            <section className="space-y-3">
+              {/* Large ZIP Soft Warning */}
+              {showLargeZipWarning && !isJobRunning && (
+                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 rounded-lg text-amber-800 dark:text-amber-300">
+                  <span className="flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>
+                      Selected total is{' '}
+                      <strong className="font-mono tabular-nums">
+                        {formatBytes(targetDownloadBytes)}
+                      </strong>
+                      . Very large in-browser ZIP archives can hit browser memory limits—use Save to
+                      folder or download smaller batches.
+                    </span>
+                  </span>
                 </div>
               )}
 
-              {/* Recursive Scan Progress Banner */}
-              {isScanningRecursive && scanProgress && (
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <Loader2 className="w-4 h-4 text-blue-600 dark:text-blue-400 animate-spin shrink-0" />
-                    <div className="min-w-0 text-xs">
-                      <p className="font-medium text-slate-900 dark:text-slate-100 truncate">
-                        Scanning subfolders: {scanProgress.currentFolder}
-                      </p>
-                      <p className="text-slate-500 dark:text-slate-400 font-mono tabular-nums mt-0.5">
-                        {scanProgress.foldersScanned} folders scanned · {scanProgress.filesFound}{' '}
-                        files found
-                      </p>
-                    </div>
+              {/* Toolbar */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[240px]">
+                  {/* Search */}
+                  <div className="relative flex-1 min-w-[200px] max-w-xs">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Filter by file or folder name..."
+                      className="w-full pl-8 pr-8 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 dark:focus:border-blue-400 transition-colors"
+                    />
+                    {searchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setSearchQuery('')}
+                        aria-label="Clear search"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
+
+                  {/* Scope Segmented Control */}
+                  <div className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md">
+                    <button
+                      type="button"
+                      onClick={() => void handleSwitchScope('current')}
+                      className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
+                        viewScope === 'current'
+                          ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      Current level
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isLoadingFolder || !activeFolder}
+                      onClick={() => void handleSwitchScope('recursive')}
+                      className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap disabled:opacity-40 cursor-pointer ${
+                        viewScope === 'recursive'
+                          ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      All nested
+                    </button>
+                  </div>
+
+                  {totalSelectedCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedIds(new Set())}
+                      className="text-xs text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 whitespace-nowrap cursor-pointer"
+                    >
+                      Clear selection
+                    </button>
+                  )}
+                </div>
+
+                {/* Batch utility buttons */}
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <button
                     type="button"
-                    onClick={() => scanAbortRef.current?.abort()}
-                    className="px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors cursor-pointer"
+                    disabled={
+                      (visibleItems.length === 0 && totalSelectedCount === 0) ||
+                      isJobRunning ||
+                      isScanningRecursive
+                    }
+                    onClick={() => void handleSaveToLocalFolder()}
+                    title="Choose a destination folder on your device and save files directly"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap cursor-pointer"
                   >
-                    Stop scan
+                    <FolderInput className="w-3.5 h-3.5" />
+                    <span>Save to folder</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={
+                      (visibleFiles.length === 0 && totalSelectedCount === 0) ||
+                      isJobRunning ||
+                      isScanningRecursive
+                    }
+                    onClick={() => void handleBatchIndividualDownload()}
+                    title="Download selected files or folders individually"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>
+                      Download files
+                      {totalSelectedCount > 0 ? ` (${totalSelectedCount})` : ''}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={targetFilesForDirectActions.length === 0}
+                    onClick={() => void handleCopyLinks()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    {copiedLinks ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">Copy links</span>
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={targetFilesForDirectActions.length === 0 || !activeFolder}
+                    onClick={() =>
+                      activeFolder &&
+                      exportManifestCsv(targetFilesForDirectActions, activeFolder.name)
+                    }
+                    title="Export file list as CSV"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">CSV</span>
                   </button>
                 </div>
-              )}
+              </div>
 
-              {/* Active Download Job Panel */}
-              {downloadJob && (
-                <DownloadPanel
-                  job={downloadJob}
-                  onCancel={() => downloadAbortRef.current?.abort()}
-                  onDismiss={() => setDownloadJob(null)}
-                  onRetryFailed={(failedItems) =>
-                    void startBatchDownload(
-                      failedItems,
-                      downloadJob.mode,
-                      `${downloadJob.archiveName}-retry`
-                    )
-                  }
-                />
-              )}
-
-              {/* Toolbar & File Table */}
-              {(activeFolder || isLoadingFolder) && (
-                <section className="space-y-3">
-                  {/* Large ZIP Soft Warning */}
-                  {showLargeZipWarning && !isJobRunning && (
-                    <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 rounded-lg text-amber-800 dark:text-amber-300">
-                      <span className="flex items-center gap-2">
-                        <AlertTriangle className="w-4 h-4 shrink-0" />
-                        <span>
-                          Selected total is{' '}
-                          <strong className="font-mono tabular-nums">
-                            {formatBytes(targetDownloadBytes)}
-                          </strong>
-                          . Very large in-browser ZIP archives can hit browser memory limits—consider
-                          downloading individually or selecting smaller batches.
-                        </span>
-                      </span>
-                    </div>
-                  )}
-
-                  {/* Toolbar */}
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[240px]">
-                      {/* Search */}
-                      <div className="relative flex-1 min-w-[200px] max-w-xs">
-                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                        <input
-                          type="text"
-                          value={searchQuery}
-                          onChange={(e) => setSearchQuery(e.target.value)}
-                          placeholder="Filter by file name..."
-                          className="w-full pl-8 pr-8 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 dark:focus:border-blue-400 transition-colors"
-                        />
-                        {searchQuery && (
-                          <button
-                            type="button"
-                            onClick={() => setSearchQuery('')}
-                            aria-label="Clear search"
-                            className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                      </div>
-
-                      {/* Scope Segmented Control */}
-                      <div className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md">
-                        <button
-                          type="button"
-                          onClick={() => void handleSwitchScope('current')}
-                          className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
-                            viewScope === 'current'
-                              ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                          }`}
-                        >
-                          Current level
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isLoadingFolder || !activeFolder}
-                          onClick={() => void handleSwitchScope('recursive')}
-                          className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap disabled:opacity-40 cursor-pointer ${
-                            viewScope === 'recursive'
-                              ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                          }`}
-                        >
-                          All nested
-                        </button>
-                      </div>
-
-                      {selectedFiles.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => setSelectedIds(new Set())}
-                          className="text-xs text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 whitespace-nowrap cursor-pointer"
-                        >
-                          Clear selection
-                        </button>
-                      )}
-                    </div>
-
-                    {/* Batch utility buttons */}
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        disabled={targetFilesForDownload.length === 0 || isJobRunning}
-                        onClick={() =>
-                          void startBatchDownload(targetFilesForDownload, 'individual')
-                        }
-                        title="Download files one-by-one without creating a ZIP archive"
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap cursor-pointer"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        <span>
-                          Download files
-                          {selectedFiles.length > 0 ? ` (${selectedFiles.length})` : ''}
-                        </span>
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={targetFilesForDownload.length === 0}
-                        onClick={() => void handleCopyLinks()}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap cursor-pointer"
-                      >
-                        {copiedLinks ? (
-                          <>
-                            <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                            <span>Copied</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3.5 h-3.5" />
-                            <span className="hidden sm:inline">Copy links</span>
-                          </>
-                        )}
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={targetFilesForDownload.length === 0 || !activeFolder}
-                        onClick={() =>
-                          activeFolder &&
-                          exportManifestCsv(targetFilesForDownload, activeFolder.name)
-                        }
-                        title="Export file list as CSV"
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap cursor-pointer"
-                      >
-                        <FileSpreadsheet className="w-3.5 h-3.5" />
-                        <span className="hidden sm:inline">CSV</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Data Grid */}
-                  <FileTable
-                    items={visibleItems}
-                    isLoading={isLoadingFolder}
-                    viewScope={viewScope}
-                    exportPref={exportPref}
-                    selectedIds={selectedIds}
-                    onToggleSelect={handleToggleSelect}
-                    onToggleSelectAllVisible={handleToggleSelectAllVisible}
-                    sortField={sortField}
-                    sortDirection={sortDirection}
-                    onSort={handleSort}
-                    onOpenFolder={handleOpenSubfolder}
-                    onDownloadSingleFile={(file) => void handleDownloadSingleFile(file)}
-                    onDownloadSubfolderZip={(folder) => void handleDownloadSubfolderZip(folder)}
-                    activeSingleDownloadIds={activeSingleDownloadIds}
-                    isJobRunning={isJobRunning}
-                    hasActiveFilters={hasActiveFilters}
-                    onClearFilters={() => {
-                      setSearchQuery('');
-                      setCategoryFilter('all');
-                    }}
-                  />
-                </section>
-              )}
-            </>
+              {/* Data Grid */}
+              <FileTable
+                items={visibleItems}
+                isLoading={isLoadingFolder}
+                viewScope={viewScope}
+                exportPref={exportPref}
+                selectedIds={selectedIds}
+                onToggleSelect={handleToggleSelect}
+                onToggleSelectAllVisible={handleToggleSelectAllVisible}
+                sortField={sortField}
+                sortDirection={sortDirection}
+                onSort={handleSort}
+                onOpenFolder={handleOpenSubfolder}
+                onPreviewFile={(file) => setPreviewItem(file)}
+                onDownloadSingleFile={(file) => void handleDownloadSingleFile(file)}
+                onDownloadSubfolderZip={(folder) => void handleDownloadSubfolderZip(folder)}
+                activeSingleDownloadIds={activeSingleDownloadIds}
+                isJobRunning={isJobRunning}
+                hasActiveFilters={hasActiveFilters}
+                onClearFilters={() => {
+                  setSearchQuery('');
+                  setCategoryFilter('all');
+                }}
+              />
+            </section>
           )}
         </main>
       </div>
+
+      {/* File Preview Modal */}
+      {previewItem && (
+        <PreviewModal
+          item={previewItem}
+          files={visibleFiles}
+          accessToken={getAccessToken()}
+          exportPref={exportPref}
+          isDownloading={activeSingleDownloadIds.has(previewItem.id)}
+          onClose={() => setPreviewItem(null)}
+          onSelectFile={(nextItem) => setPreviewItem(nextItem)}
+          onDownload={(file) => void handleDownloadSingleFile(file)}
+        />
+      )}
     </div>
   );
 }
