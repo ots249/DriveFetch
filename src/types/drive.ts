@@ -92,7 +92,8 @@ export interface DownloadJobState {
   mode: 'zip' | 'individual' | 'directory';
   strategy?: 'browser-zip' | 'stream-zip' | 'individual' | 'directory';
   archiveName: string;
-  phase: 'idle' | 'downloading' | 'zipping' | 'done' | 'cancelled' | 'error';
+  phase: 'idle' | 'downloading' | 'paused' | 'zipping' | 'done' | 'cancelled' | 'error';
+  offlinePaused?: boolean;
   tasks: DownloadTaskItem[];
   zipPercent: number;
   startedAt: number;

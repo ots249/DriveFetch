@@ -45,6 +45,7 @@ import {
   DriveApiError,
   loadFolderBundle,
   RecursiveScanProgress,
+  resolvePublicFileSizes,
   scanFolderRecursively,
 } from './lib/driveApi';
 import {
@@ -163,12 +164,14 @@ export default function App() {
   const [downloadJob, setDownloadJob] = useState<DownloadJobState | null>(null);
   const [activeSingleDownloadIds, setActiveSingleDownloadIds] = useState<Set<string>>(new Set());
   const [copiedLinks, setCopiedLinks] = useState(false);
+  const [isResolvingSizes, setIsResolvingSizes] = useState(false);
 
   // Transient notice
   const [notice, setNotice] = useState<string | null>(null);
 
   const loadAbortRef = useRef<AbortController | null>(null);
   const scanAbortRef = useRef<AbortController | null>(null);
+  const sizeAbortRef = useRef<AbortController | null>(null);
   const downloadAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -239,6 +242,42 @@ export default function App() {
     return null;
   }, []);
 
+  const hydratePublicSizes = useCallback(async (itemsToCheck: DriveItem[]) => {
+    const unresolved = itemsToCheck.filter(
+      (i) => !i.isFolder && !i.isGoogleNative && i.size === null
+    );
+    if (unresolved.length === 0) return;
+
+    sizeAbortRef.current?.abort();
+    const controller = new AbortController();
+    sizeAbortRef.current = controller;
+    setIsResolvingSizes(true);
+
+    try {
+      for (let i = 0; i < unresolved.length; i += 40) {
+        if (controller.signal.aborted) break;
+        const batch = unresolved.slice(i, i + 40);
+        const sizes = await resolvePublicFileSizes(batch, controller.signal);
+        if (controller.signal.aborted) break;
+
+        if (Object.keys(sizes).length > 0) {
+          const applySizes = (list: DriveItem[]) =>
+            list.map((item) => {
+              const resolved = sizes[item.effectiveId];
+              return resolved !== undefined ? { ...item, size: resolved } : item;
+            });
+
+          setCurrentItems((prev) => applySizes(prev));
+          setRecursiveFiles((prev) => (prev ? applySizes(prev) : null));
+        }
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setIsResolvingSizes(false);
+      }
+    }
+  }, []);
+
   const loadFolderById = useCallback(
     async (
       folderId: string,
@@ -257,6 +296,8 @@ export default function App() {
 
       loadAbortRef.current?.abort();
       scanAbortRef.current?.abort();
+      sizeAbortRef.current?.abort();
+      setIsResolvingSizes(false);
       const controller = new AbortController();
       loadAbortRef.current = controller;
 
@@ -319,6 +360,10 @@ export default function App() {
         setActiveFolder(bundle.folder);
         setCurrentItems(bundle.items);
 
+        if (bundle.folder.source === 'public') {
+          void hydratePublicSizes(bundle.items);
+        }
+
         if (options.breadcrumbTrail) {
           setBreadcrumbs(options.breadcrumbTrail);
         } else {
@@ -345,7 +390,7 @@ export default function App() {
         }
       }
     },
-    [handleAuthExpired, saveRecentFolder]
+    [handleAuthExpired, hydratePublicSizes, saveRecentFolder]
   );
 
   const handleSignIn = useCallback(
@@ -384,7 +429,9 @@ export default function App() {
   const handleSignOut = useCallback(async () => {
     loadAbortRef.current?.abort();
     scanAbortRef.current?.abort();
+    sizeAbortRef.current?.abort();
     downloadAbortRef.current?.abort();
+    setIsResolvingSizes(false);
     await logout();
     setUser(null);
     setHasToken(false);
@@ -504,6 +551,9 @@ export default function App() {
         if (controller.signal.aborted) return;
         setRecursiveFiles(result.files);
         setRecursiveFolderCount(result.folders.length);
+        if (!token || activeFolder.source === 'public') {
+          void hydratePublicSizes(result.files);
+        }
       } catch (err: unknown) {
         if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
           setViewScope('current');
@@ -519,7 +569,7 @@ export default function App() {
         }
       }
     },
-    [activeFolder, handleAuthExpired, recursiveFiles]
+    [activeFolder, handleAuthExpired, hydratePublicSizes, recursiveFiles]
   );
 
   // Source items for current scope
@@ -672,7 +722,9 @@ export default function App() {
   );
 
   const isJobRunning =
-    downloadJob?.phase === 'downloading' || downloadJob?.phase === 'zipping';
+    downloadJob?.phase === 'downloading' ||
+    downloadJob?.phase === 'zipping' ||
+    downloadJob?.phase === 'paused';
 
   // Start batch ZIP, individual, or directory save job
   const startBatchDownload = useCallback(
@@ -1334,12 +1386,17 @@ export default function App() {
                   </p>
                 </div>
                 <div className="px-4 py-3">
-                  <p className="text-xs text-slate-500 dark:text-slate-400">Known size</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                    <span>Known size</span>
+                    {isResolvingSizes && (
+                      <Loader2 className="w-3 h-3 animate-spin text-blue-600 dark:text-blue-400" />
+                    )}
+                  </p>
                   <p className="mt-1 text-lg font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
                     {totalScopeSize > 0
                       ? formatBytes(totalScopeSize)
-                      : activeFolder.source === 'public' && activeScopeFiles.length > 0
-                        ? 'Public stream'
+                      : isResolvingSizes
+                        ? 'Calculating...'
                         : '—'}
                   </p>
                 </div>

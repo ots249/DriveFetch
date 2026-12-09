@@ -13,6 +13,11 @@ import {
   isRateLimitError,
   isRetryableDriveError,
 } from './driveApi';
+import {
+  isBrowserOffline,
+  isLikelyNetworkDisconnect,
+  waitForNetworkOnline,
+} from './networkWait';
 import { playZipCompleteChime } from './soundEffects';
 import {
   deduplicateZipPath,
@@ -208,10 +213,22 @@ async function runServerStreamZipJob(params: {
   exportPref: ExportFormatPreference;
   signal: AbortSignal;
   onUpdate: (state: DownloadJobState) => void;
+  partNumber?: number;
 }): Promise<void> {
-  const { files, archiveName, accessToken, exportPref, signal, onUpdate } = params;
+  const {
+    files,
+    archiveName,
+    accessToken,
+    exportPref,
+    signal,
+    onUpdate,
+    partNumber = 1,
+  } = params;
   const allTasks = buildInitialTasks(files, exportPref);
   const startedAt = Date.now();
+  const baseArchiveName = archiveName.replace(/-part\d+$/, '');
+  const effectiveArchiveName =
+    partNumber > 1 ? `${baseArchiveName}-part${partNumber}` : archiveName;
 
   const skippedTasks: DownloadTaskItem[] = [];
   const streamableTasks: DownloadTaskItem[] = [];
@@ -230,7 +247,7 @@ async function runServerStreamZipJob(params: {
     onUpdate({
       mode: 'zip',
       strategy: 'stream-zip',
-      archiveName,
+      archiveName: effectiveArchiveName,
       phase: 'error',
       tasks: allTasks,
       zipPercent: 0,
@@ -251,8 +268,9 @@ async function runServerStreamZipJob(params: {
   onUpdate({
     mode: 'zip',
     strategy: 'stream-zip',
-    archiveName,
+    archiveName: effectiveArchiveName,
     phase: 'downloading',
+    offlinePaused: false,
     tasks: allTasks,
     zipPercent: 0,
     startedAt,
@@ -261,15 +279,42 @@ async function runServerStreamZipJob(params: {
     completedCount: 0,
     failedCount: 0,
     retryCount: 0,
-    activeFileName: 'Preparing direct 2+ GB ZIP64 stream...',
+    activeFileName:
+      partNumber > 1
+        ? `Resuming remaining files (${streamableTasks.length})...`
+        : 'Preparing direct 2+ GB ZIP64 stream...',
     currentSpeedBps: 0,
     speedHistory: [
       { elapsedSec: 0, label: '0s', speedBps: 0, speedKBps: 0, bytesDownloaded: 0 },
     ],
   });
 
+  if (isBrowserOffline()) {
+    onUpdate({
+      mode: 'zip',
+      strategy: 'stream-zip',
+      archiveName: effectiveArchiveName,
+      phase: 'paused',
+      offlinePaused: true,
+      tasks: allTasks,
+      zipPercent: 0,
+      startedAt,
+      bytesDownloaded: 0,
+      totalBytes: streamableTasks.reduce((acc, t) => acc + t.totalBytes, 0),
+      completedCount: 0,
+      failedCount: 0,
+      retryCount: 0,
+      activeFileName: 'Paused — waiting for network connection',
+      currentSpeedBps: 0,
+      speedHistory: [
+        { elapsedSec: 0, label: '0s', speedBps: 0, speedKBps: 0, bytesDownloaded: 0 },
+      ],
+    });
+    await waitForNetworkOnline(signal);
+  }
+
   const manifestPayload = {
-    archiveName,
+    archiveName: effectiveArchiveName,
     files: streamableTasks.map((t) => {
       const spec = t.item.isGoogleNative
         ? getGoogleExportSpec(t.item.effectiveMimeType, exportPref)
@@ -311,7 +356,7 @@ async function runServerStreamZipJob(params: {
   }
 
   const { sessionId } = (await createRes.json()) as { sessionId: string };
-  const safeArchiveName = `${sanitizeFilename(archiveName)}.zip`;
+  const safeArchiveName = `${sanitizeFilename(effectiveArchiveName)}.zip`;
 
   const onAbort = () => {
     void fetch(`/api/download/zip-session/${encodeURIComponent(sessionId)}/cancel`, {
@@ -324,6 +369,32 @@ async function runServerStreamZipJob(params: {
   triggerUrlDownload(`/api/download/zip/${encodeURIComponent(sessionId)}`, safeArchiveName);
 
   const taskItemMap = new Map(streamableTasks.map((t) => [t.id, t.item]));
+  let latestSnapshot: ServerZipStatusResponse | null = null;
+  let lastTasksSnapshot: DownloadTaskItem[] = allTasks;
+
+  const emitPausedFromSnapshot = () => {
+    onUpdate({
+      mode: 'zip',
+      strategy: 'stream-zip',
+      archiveName: effectiveArchiveName,
+      phase: 'paused',
+      offlinePaused: true,
+      tasks: lastTasksSnapshot,
+      zipPercent: 0,
+      startedAt: latestSnapshot?.startedAt ?? startedAt,
+      bytesDownloaded: latestSnapshot?.bytesDownloaded ?? 0,
+      totalBytes:
+        latestSnapshot?.totalBytes ?? streamableTasks.reduce((acc, t) => acc + t.totalBytes, 0),
+      completedCount: latestSnapshot?.completedCount ?? 0,
+      failedCount: latestSnapshot?.failedCount ?? 0,
+      retryCount: lastTasksSnapshot.reduce((acc, t) => acc + (t.retries || 0), 0),
+      activeFileName: 'Paused — waiting for network connection to resume ZIP64 stream',
+      currentSpeedBps: 0,
+      speedHistory: latestSnapshot?.speedHistory ?? [
+        { elapsedSec: 0, label: '0s', speedBps: 0, speedKBps: 0, bytesDownloaded: 0 },
+      ],
+    });
+  };
 
   try {
     while (true) {
@@ -331,37 +402,60 @@ async function runServerStreamZipJob(params: {
         onUpdate({
           mode: 'zip',
           strategy: 'stream-zip',
-          archiveName,
+          archiveName: effectiveArchiveName,
           phase: 'cancelled',
-          tasks: allTasks.map((t) =>
+          offlinePaused: false,
+          tasks: lastTasksSnapshot.map((t) =>
             t.status === 'queued' || t.status === 'downloading' ? { ...t, status: 'cancelled' } : t
           ),
           zipPercent: 0,
           startedAt,
-          bytesDownloaded: 0,
-          totalBytes: 0,
-          completedCount: 0,
-          failedCount: 0,
+          bytesDownloaded: latestSnapshot?.bytesDownloaded ?? 0,
+          totalBytes: latestSnapshot?.totalBytes ?? 0,
+          completedCount: latestSnapshot?.completedCount ?? 0,
+          failedCount: latestSnapshot?.failedCount ?? 0,
           retryCount: 0,
           activeFileName: '',
           currentSpeedBps: 0,
-          speedHistory: [],
+          speedHistory: latestSnapshot?.speedHistory ?? [],
         });
         return;
+      }
+
+      if (isBrowserOffline()) {
+        emitPausedFromSnapshot();
+        await waitForNetworkOnline(signal);
+        if (signal.aborted) continue;
       }
 
       await new Promise((r) => setTimeout(r, 450));
       if (signal.aborted) continue;
 
-      const statusRes = await fetch(
-        `/api/download/zip-session/${encodeURIComponent(sessionId)}/status`,
-        { signal }
-      );
+      let statusRes: Response;
+      try {
+        statusRes = await fetch(
+          `/api/download/zip-session/${encodeURIComponent(sessionId)}/status`,
+          { signal, cache: 'no-store' }
+        );
+      } catch (pollErr: unknown) {
+        if (signal.aborted || (pollErr instanceof DOMException && pollErr.name === 'AbortError')) {
+          continue;
+        }
+        if (isLikelyNetworkDisconnect(pollErr)) {
+          emitPausedFromSnapshot();
+          await waitForNetworkOnline(signal);
+          continue;
+        }
+        throw pollErr;
+      }
+
       if (!statusRes.ok) {
         break;
       }
 
       const snap = (await statusRes.json()) as ServerZipStatusResponse;
+      latestSnapshot = snap;
+
       const mergedTasks: DownloadTaskItem[] = [
         ...snap.tasks.map((st) => ({
           id: st.id,
@@ -376,6 +470,32 @@ async function runServerStreamZipJob(params: {
         })),
         ...skippedTasks,
       ];
+      lastTasksSnapshot = mergedTasks;
+
+      // If browser dropped the native download connection during a network interruption, resume remaining files automatically
+      if (snap.phase === 'cancelled' && !signal.aborted) {
+        const remainingItems = snap.tasks
+          .filter((st) => st.status !== 'completed' && st.status !== 'skipped')
+          .map((st) => taskItemMap.get(st.id))
+          .filter((item): item is DriveItem => Boolean(item));
+
+        if (remainingItems.length > 0 && partNumber < 4) {
+          emitPausedFromSnapshot();
+          await waitForNetworkOnline(signal);
+          if (signal.aborted) continue;
+          signal.removeEventListener('abort', onAbort);
+          await runServerStreamZipJob({
+            files: remainingItems,
+            archiveName: baseArchiveName,
+            accessToken,
+            exportPref,
+            signal,
+            onUpdate,
+            partNumber: partNumber + 1,
+          });
+          return;
+        }
+      }
 
       const totalRetries = snap.tasks.reduce((acc, t) => acc + (t.retries || 0), 0);
       const mappedPhase: DownloadJobState['phase'] =
@@ -388,8 +508,9 @@ async function runServerStreamZipJob(params: {
       onUpdate({
         mode: 'zip',
         strategy: 'stream-zip',
-        archiveName,
+        archiveName: effectiveArchiveName,
         phase: mappedPhase,
+        offlinePaused: false,
         tasks: mergedTasks,
         zipPercent: snap.phase === 'finalizing' ? 96 : snap.phase === 'done' ? 100 : 0,
         startedAt: snap.startedAt,
@@ -497,7 +618,9 @@ export async function runDownloadJob(params: {
 
   let currentPhase: DownloadJobState['phase'] = 'downloading';
   let currentActiveFile = tasks[0]?.name || '';
+  let lastResumedFile = tasks[0]?.name || '';
   let currentZipPercent = 0;
+  let offlinePauseRefCount = 0;
 
   const byteWindow: Array<{ ts: number; bytes: number }> = [{ ts: startedAt, bytes: 0 }];
   const speedHistory: DownloadSpeedPoint[] = [
@@ -573,7 +696,7 @@ export async function runDownloadJob(params: {
       computeTotals();
     if (currentPhase === 'downloading') {
       recordSpeedSample(now, bytesDownloaded);
-    } else if (currentPhase === 'done' || currentPhase === 'zipping') {
+    } else if (currentPhase === 'done' || currentPhase === 'zipping' || currentPhase === 'paused') {
       currentSpeedBps = 0;
     }
 
@@ -582,6 +705,7 @@ export async function runDownloadJob(params: {
       strategy,
       archiveName,
       phase: currentPhase,
+      offlinePaused: offlinePauseRefCount > 0 || currentPhase === 'paused',
       tasks: [...tasks],
       zipPercent: currentZipPercent,
       startedAt,
@@ -597,8 +721,36 @@ export async function runDownloadJob(params: {
     });
   };
 
+  const handleNetworkPauseChange = (paused: boolean) => {
+    if (paused) {
+      offlinePauseRefCount++;
+      if (offlinePauseRefCount === 1 && currentPhase !== 'cancelled' && currentPhase !== 'error') {
+        emit(
+          {
+            phase: 'paused',
+            offlinePaused: true,
+            activeFileName: 'Paused — waiting for network connection',
+          },
+          true
+        );
+      }
+    } else {
+      offlinePauseRefCount = Math.max(0, offlinePauseRefCount - 1);
+      if (offlinePauseRefCount === 0 && currentPhase === 'paused' && !signal.aborted) {
+        emit(
+          {
+            phase: 'downloading',
+            offlinePaused: false,
+            activeFileName: lastResumedFile,
+          },
+          true
+        );
+      }
+    }
+  };
+
   const samplerTimer = setInterval(() => {
-    if (currentPhase !== 'downloading' || signal.aborted) return;
+    if (currentPhase !== 'downloading' || offlinePauseRefCount > 0 || signal.aborted) return;
     emit({ phase: 'downloading' }, true);
   }, 500);
 
@@ -620,14 +772,21 @@ export async function runDownloadJob(params: {
       return;
     }
 
+    if (isBrowserOffline()) {
+      await waitForNetworkOnline(signal, handleNetworkPauseChange);
+    }
+
     // Adaptive rate-limit cooldown shared across workers
     if (Date.now() < rateCooldownUntil) {
       await new Promise((r) => setTimeout(r, Math.max(0, rateCooldownUntil - Date.now())));
     }
 
+    lastResumedFile = task.name;
     task.status = 'downloading';
     task.error = undefined;
-    emit({ activeFileName: task.name }, true);
+    if (offlinePauseRefCount === 0) {
+      emit({ activeFileName: task.name }, true);
+    }
 
     try {
       // For huge individual public files (>= 60 MB), stream natively to disk without JS memory buffering
@@ -649,14 +808,18 @@ export async function runDownloadJob(params: {
           if (total > task.totalBytes) {
             task.totalBytes = total;
           }
-          emit({ activeFileName: task.name });
+          lastResumedFile = task.name;
+          if (offlinePauseRefCount === 0) {
+            emit({ phase: 'downloading', activeFileName: task.name });
+          }
         },
         signal,
         undefined,
         () => {
           task.retries = (task.retries || 0) + 1;
           emit({ activeFileName: task.name }, true);
-        }
+        },
+        handleNetworkPauseChange
       );
 
       task.loadedBytes = blob.size;

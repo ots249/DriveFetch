@@ -10,6 +10,7 @@ import {
   SkipForward,
   Volume2,
   VolumeX,
+  WifiOff,
   X,
   XCircle,
 } from 'lucide-react';
@@ -43,7 +44,8 @@ export const DownloadPanel: React.FC<DownloadPanelProps> = ({
   const [showChart, setShowChart] = useState(true);
   const [soundOn, setSoundOn] = useState<boolean>(() => isChimeEnabled());
 
-  const isRunning = job.phase === 'downloading' || job.phase === 'zipping';
+  const isPaused = job.phase === 'paused' || Boolean(job.offlinePaused);
+  const isRunning = job.phase === 'downloading' || job.phase === 'zipping' || isPaused;
   const totalCount = job.tasks.length;
   const skippedCount = job.tasks.filter((t) => t.status === 'skipped').length;
   const failedItems = job.tasks.filter((t) => t.status === 'failed').map((t) => t.item);
@@ -76,6 +78,8 @@ export const DownloadPanel: React.FC<DownloadPanelProps> = ({
 
   const getHeadline = () => {
     switch (job.phase) {
+      case 'paused':
+        return 'Paused offline — auto-resuming on reconnect';
       case 'downloading':
         if (job.mode === 'zip') return `Fetching files for ${job.archiveName}.zip`;
         if (job.mode === 'directory') return `Saving files into "${job.archiveName}"`;
@@ -106,7 +110,16 @@ export const DownloadPanel: React.FC<DownloadPanelProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="relative flex items-center justify-center shrink-0">
-              {isRunning && (
+              {isPaused && (
+                <>
+                  <span
+                    aria-hidden="true"
+                    className="absolute inset-0 rounded-full bg-amber-500/20 dark:bg-amber-400/20 animate-ping"
+                  />
+                  <WifiOff className="relative w-4 h-4 text-amber-600 dark:text-amber-400" />
+                </>
+              )}
+              {isRunning && !isPaused && (
                 <>
                   <span
                     aria-hidden="true"
@@ -286,11 +299,13 @@ export const DownloadPanel: React.FC<DownloadPanelProps> = ({
                   ? 'bg-slate-400 dark:bg-slate-600'
                   : job.phase === 'done'
                     ? 'bg-emerald-600 dark:bg-emerald-500'
-                    : 'bg-blue-700 dark:bg-blue-500 shadow-[0_0_8px_rgba(37,99,235,0.45)]'
+                    : isPaused
+                      ? 'bg-amber-500 dark:bg-amber-400'
+                      : 'bg-blue-700 dark:bg-blue-500 shadow-[0_0_8px_rgba(37,99,235,0.45)]'
             }`}
             style={{ width: `${progressPercent}%` }}
           >
-            {isRunning && (
+            {isRunning && !isPaused && (
               <span
                 aria-hidden="true"
                 className="absolute inset-y-0 left-0 w-1/2 bg-gradient-to-r from-transparent via-white/35 to-transparent animate-progress-sheen"
@@ -299,17 +314,27 @@ export const DownloadPanel: React.FC<DownloadPanelProps> = ({
           </div>
         </div>
 
-        {isRunning && job.activeFileName && (
+        {isRunning && (job.activeFileName || isPaused) && (
           <p className="text-xs text-slate-500 dark:text-slate-400 truncate flex items-center gap-2">
             <span
               aria-hidden="true"
-              className="inline-block w-1.5 h-1.5 rounded-full bg-blue-600 dark:bg-blue-400 animate-pulse shrink-0"
+              className={`inline-block w-1.5 h-1.5 rounded-full animate-pulse shrink-0 ${
+                isPaused ? 'bg-amber-500 dark:bg-amber-400' : 'bg-blue-600 dark:bg-blue-400'
+              }`}
             />
             <span className="truncate">
-              {job.phase === 'zipping' ? 'Compressing: ' : 'Current: '}
-              <span className="text-slate-700 dark:text-slate-300 font-medium">
-                {job.activeFileName}
-              </span>
+              {isPaused ? (
+                <span className="text-amber-700 dark:text-amber-300 font-medium">
+                  Waiting for network reconnection (Range resumption ready)
+                </span>
+              ) : (
+                <>
+                  {job.phase === 'zipping' ? 'Compressing: ' : 'Current: '}
+                  <span className="text-slate-700 dark:text-slate-300 font-medium">
+                    {job.activeFileName}
+                  </span>
+                </>
+              )}
             </span>
           </p>
         )}

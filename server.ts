@@ -204,9 +204,193 @@ interface ParsedPublicItem {
   id: string;
   name: string;
   mimeType: string;
+  size?: number;
   webViewLink: string;
   thumbnailLink?: string;
+  modifiedTime?: string;
   modifiedDisplay?: string;
+}
+
+interface IvdFileMetadata {
+  size?: number;
+  modifiedTime?: string;
+}
+
+async function fetchDriveIvdMetadata(
+  folderId: string,
+  resourceKey: string | undefined,
+  parentSignal: AbortSignal
+): Promise<Map<string, IvdFileMetadata>> {
+  const result = new Map<string, IvdFileMetadata>();
+  const timeoutController = new AbortController();
+  const timer = setTimeout(() => timeoutController.abort(), 3500);
+  const onParentAbort = () => timeoutController.abort();
+  parentSignal.addEventListener('abort', onParentAbort, { once: true });
+
+  try {
+    const url = new URL(`https://drive.google.com/drive/folders/${encodeURIComponent(folderId)}`);
+    if (resourceKey) {
+      url.searchParams.set('resourcekey', resourceKey);
+    }
+
+    const res = await fetch(url.toString(), {
+      redirect: 'follow',
+      signal: timeoutController.signal,
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml',
+      },
+    });
+
+    if (!res.ok || res.url.includes('accounts.google.com')) {
+      return result;
+    }
+
+    const html = await res.text();
+    const match = html.match(/window\['_DRIVE_ivd'\]\s*=\s*(['"])([\s\S]*?)\1\s*;/);
+    if (!match?.[2]) {
+      return result;
+    }
+
+    // Decode JS hex/quote/slash escapes while keeping valid JSON \uXXXX intact
+    const decoded = match[2]
+      .replace(/\\x([0-9a-fA-F]{2})/g, (_, hex: string) =>
+        String.fromCharCode(Number.parseInt(hex, 16))
+      )
+      .replace(/\\\//g, '/')
+      .replace(/\\"/g, '"')
+      .replace(/\\'/g, "'");
+
+    const parsed = JSON.parse(decoded) as unknown;
+    if (!Array.isArray(parsed)) return result;
+
+    const visitEntries = (node: unknown) => {
+      if (!Array.isArray(node)) return;
+      if (
+        node.length >= 14 &&
+        typeof node[0] === 'string' &&
+        DRIVE_ID_RE.test(node[0])
+      ) {
+        const id = node[0];
+        const rawSize = node[13];
+        const sizeNum =
+          typeof rawSize === 'number'
+            ? rawSize
+            : typeof rawSize === 'string' && /^\d+$/.test(rawSize)
+              ? Number(rawSize)
+              : undefined;
+        const rawTime = node[9] ?? node[10];
+        const timeNum = typeof rawTime === 'number' && rawTime > 1_000_000_000_000 ? rawTime : undefined;
+
+        const meta: IvdFileMetadata = {};
+        if (sizeNum !== undefined && Number.isFinite(sizeNum) && sizeNum >= 0) {
+          meta.size = sizeNum;
+        }
+        if (timeNum !== undefined) {
+          meta.modifiedTime = new Date(timeNum).toISOString();
+        }
+        if (meta.size !== undefined || meta.modifiedTime !== undefined) {
+          result.set(id, meta);
+        }
+        return;
+      }
+
+      for (const child of node) {
+        if (Array.isArray(child)) {
+          visitEntries(child);
+        }
+      }
+    };
+
+    visitEntries(parsed);
+  } catch {
+    // Non-fatal: embeddedfolderview still lists all files cleanly
+  } finally {
+    clearTimeout(timer);
+    parentSignal.removeEventListener('abort', onParentAbort);
+  }
+
+  return result;
+}
+
+function parseContentRangeTotal(contentRange: string | null): number | null {
+  if (!contentRange) return null;
+  const match = contentRange.match(/\/(\d+)\s*$/);
+  if (!match?.[1]) return null;
+  const total = Number(match[1]);
+  return Number.isFinite(total) && total >= 0 ? total : null;
+}
+
+async function probePublicFileSize(
+  fileId: string,
+  resourceKey: string | undefined,
+  parentSignal: AbortSignal
+): Promise<number | null> {
+  const probeController = new AbortController();
+  const timer = setTimeout(() => probeController.abort(), 8000);
+  const onParentAbort = () => probeController.abort();
+  parentSignal.addEventListener('abort', onParentAbort, { once: true });
+
+  try {
+    const url = buildPublicDownloadUrl(fileId, resourceKey);
+    const headRes = await fetch(url, {
+      method: 'HEAD',
+      redirect: 'follow',
+      signal: probeController.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; DriveFetch/1.0)',
+      },
+    });
+
+    const headCt = headRes.headers.get('content-type') || '';
+    const headLen = headRes.headers.get('content-length');
+    if (
+      headRes.ok &&
+      !headCt.includes('text/html') &&
+      headLen &&
+      /^\d+$/.test(headLen)
+    ) {
+      return Number(headLen);
+    }
+
+    // Fallback for >100 MB virus-scan interstitials or servers rejecting HEAD
+    const rangeRes = await fetchPublicFileWithConfirm(
+      fileId,
+      resourceKey,
+      probeController.signal,
+      'bytes=0-0'
+    );
+    try {
+      await rangeRes.body?.cancel();
+    } catch {
+      // Ignore cancel errors
+    }
+
+    const totalFromRange = parseContentRangeTotal(rangeRes.headers.get('content-range'));
+    if (totalFromRange !== null) {
+      return totalFromRange;
+    }
+
+    const rangeCt = rangeRes.headers.get('content-type') || '';
+    const rangeLen = rangeRes.headers.get('content-length');
+    if (
+      rangeRes.ok &&
+      rangeRes.status !== 206 &&
+      !rangeCt.includes('text/html') &&
+      rangeLen &&
+      /^\d+$/.test(rangeLen)
+    ) {
+      return Number(rangeLen);
+    }
+  } catch {
+    // Ignore per-file probe errors
+  } finally {
+    clearTimeout(timer);
+    parentSignal.removeEventListener('abort', onParentAbort);
+  }
+
+  return null;
 }
 
 function parseEmbeddedFolderHtml(html: string, folderId: string) {
@@ -607,6 +791,12 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
 
+  // Lightweight network connectivity heartbeat for offline/reconnect detection
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, ts: Date.now() });
+  });
+
   // Public Google Drive folder listing endpoint
   app.get('/api/public/folder/:folderId', async (req: Request, res: Response) => {
     const folderId = String(req.params.folderId || '');
@@ -622,7 +812,9 @@ async function startServer() {
     }
 
     const controller = new AbortController();
-    req.on('close', () => controller.abort());
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
 
     try {
       const target = new URL('https://drive.google.com/embeddedfolderview');
@@ -631,14 +823,17 @@ async function startServer() {
         target.searchParams.set('resourcekey', rawResourceKey);
       }
 
-      const upstream = await fetchWithRetry(target.toString(), {
-        redirect: 'follow',
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (compatible; DriveFetch/1.0)',
-          Accept: 'text/html,application/xhtml+xml',
-        },
-      });
+      const [upstream, ivdMap] = await Promise.all([
+        fetchWithRetry(target.toString(), {
+          redirect: 'follow',
+          signal: controller.signal,
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (compatible; DriveFetch/1.0)',
+            Accept: 'text/html,application/xhtml+xml',
+          },
+        }),
+        fetchDriveIvdMetadata(folderId, rawResourceKey, controller.signal),
+      ]);
 
       if (upstream.url.includes('accounts.google.com') || upstream.status === 401 || upstream.status === 403) {
         res.status(403).json({
@@ -680,6 +875,21 @@ async function startServer() {
 
       const { folderName, items } = parseEmbeddedFolderHtml(html, folderId);
 
+      for (const item of items) {
+        const meta = ivdMap.get(item.id);
+        if (!meta) continue;
+        if (
+          meta.size !== undefined &&
+          item.mimeType !== FOLDER_MIME &&
+          !item.mimeType.startsWith('application/vnd.google-apps.')
+        ) {
+          item.size = meta.size;
+        }
+        if (meta.modifiedTime && !item.modifiedTime) {
+          item.modifiedTime = meta.modifiedTime;
+        }
+      }
+
       res.json({
         folder: {
           id: folderId,
@@ -697,6 +907,67 @@ async function startServer() {
       });
     }
   });
+
+  // Progressive batch size resolver for public binary files (>50th item or nested subfolders)
+  app.post(
+    '/api/public/sizes',
+    express.json({ limit: '512kb' }),
+    async (req: Request, res: Response) => {
+      const body = req.body as { items?: unknown };
+      if (!Array.isArray(body?.items) || body.items.length === 0) {
+        res.json({ sizes: {} });
+        return;
+      }
+
+      const queue: Array<{ id: string; resourceKey?: string }> = [];
+      for (const raw of body.items.slice(0, 60)) {
+        if (!raw || typeof raw !== 'object') continue;
+        const rec = raw as Record<string, unknown>;
+        const id = typeof rec.id === 'string' ? rec.id : '';
+        const resourceKey = typeof rec.resourceKey === 'string' ? rec.resourceKey : undefined;
+        if (!DRIVE_ID_RE.test(id)) continue;
+        if (resourceKey && !RESOURCE_KEY_RE.test(resourceKey)) continue;
+        queue.push({ id, resourceKey });
+      }
+
+      if (queue.length === 0) {
+        res.json({ sizes: {} });
+        return;
+      }
+
+      const controller = new AbortController();
+      res.on('close', () => {
+        if (!res.writableEnded) controller.abort();
+      });
+
+      const sizes: Record<string, number> = {};
+      let cursor = 0;
+      const concurrency = Math.min(12, queue.length);
+
+      const worker = async () => {
+        while (!controller.signal.aborted) {
+          const idx = cursor++;
+          if (idx >= queue.length) return;
+          const entry = queue[idx];
+          const size = await probePublicFileSize(entry.id, entry.resourceKey, controller.signal);
+          if (size !== null) {
+            sizes[entry.id] = size;
+          }
+        }
+      };
+
+      try {
+        await Promise.all(Array.from({ length: concurrency }, () => worker()));
+        if (!res.headersSent && !res.writableEnded) {
+          res.json({ sizes });
+        }
+      } catch {
+        if (!res.headersSent && !res.writableEnded) {
+          res.json({ sizes });
+        }
+      }
+    }
+  );
 
   // Public Google Drive file download / export / preview / 2+ GB direct stream endpoint
   app.get('/api/public/file/:fileId', async (req: Request, res: Response) => {
@@ -1328,10 +1599,29 @@ async function startServer() {
   });
 
   if (process.env.NODE_ENV !== 'production') {
+    process.env.DISABLE_HMR = 'true';
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
+    });
+    app.get('/@vite/client', async (_req: Request, res: Response, next) => {
+      try {
+        const transformed = await vite.transformRequest('/@vite/client');
+        if (transformed?.code) {
+          const patched = transformed.code.replace(
+            /transport\.connect\(createHMRHandler\([^)]*\)\);?/g,
+            '/* HMR disabled */'
+          );
+          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-cache');
+          res.send(patched);
+          return;
+        }
+      } catch {
+        // Fall through to default Vite middleware on error
+      }
+      next();
     });
     app.use(vite.middlewares);
   } else {

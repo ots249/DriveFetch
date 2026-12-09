@@ -5,9 +5,16 @@ import {
   getGoogleExportSpec,
   SHORTCUT_MIME,
 } from './formatters';
+import {
+  isBrowserOffline,
+  isLikelyNetworkDisconnect,
+  waitForNetworkOnline,
+} from './networkWait';
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+const CHUNK_SIZE_BYTES = 8 * 1024 * 1024;
+const CHUNKED_RANGE_THRESHOLD_BYTES = 12 * 1024 * 1024;
 
 export class DriveApiError extends Error {
   status: number;
@@ -67,25 +74,42 @@ export async function withSmartRetry<T>(
     baseDelayMs?: number;
     signal?: AbortSignal;
     onRetry?: (attempt: number, err: unknown, delayMs: number) => void;
+    onNetworkPauseChange?: (paused: boolean) => void;
   } = {}
 ): Promise<T> {
-  const { maxAttempts = 4, baseDelayMs = 750, signal, onRetry } = options;
+  const { maxAttempts = 4, baseDelayMs = 750, signal, onRetry, onNetworkPauseChange } = options;
   let lastError: unknown;
+  let attempt = 0;
+  let offlineRecoveries = 0;
 
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+  while (attempt < maxAttempts) {
     if (signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
+    }
+    if (isBrowserOffline()) {
+      await waitForNetworkOnline(signal, onNetworkPauseChange);
     }
     try {
       return await fn(attempt);
     } catch (err: unknown) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        throw err;
+      }
       lastError = err;
+
+      if (isLikelyNetworkDisconnect(err) && offlineRecoveries < 20) {
+        offlineRecoveries++;
+        await waitForNetworkOnline(signal, onNetworkPauseChange);
+        continue;
+      }
+
       if (attempt === maxAttempts - 1 || !isRetryableDriveError(err)) {
         throw err;
       }
+      attempt++;
       const jitter = Math.round(Math.random() * 350);
-      const delayMs = Math.min(12_000, baseDelayMs * Math.pow(2, attempt)) + jitter;
-      onRetry?.(attempt + 1, err, delayMs);
+      const delayMs = Math.min(12_000, baseDelayMs * Math.pow(2, attempt - 1)) + jitter;
+      onRetry?.(attempt, err, delayMs);
       await sleepWithAbort(delayMs, signal);
     }
   }
@@ -97,7 +121,7 @@ interface RawDriveFile {
   id: string;
   name: string;
   mimeType: string;
-  size?: string;
+  size?: number | string;
   modifiedTime?: string;
   modifiedDisplay?: string;
   webViewLink?: string;
@@ -277,6 +301,33 @@ export async function fetchPublicFolderBundle(
     },
     { maxAttempts: 3, signal }
   );
+}
+
+export async function resolvePublicFileSizes(
+  items: Array<{ effectiveId: string; resourceKey?: string }>,
+  signal?: AbortSignal
+): Promise<Record<string, number>> {
+  if (items.length === 0) return {};
+
+  try {
+    const res = await fetch('/api/public/sizes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: items.map((item) => ({
+          id: item.effectiveId,
+          resourceKey: item.resourceKey,
+        })),
+      }),
+      signal,
+    });
+
+    if (!res.ok) return {};
+    const data = (await res.json()) as { sizes?: Record<string, number> };
+    return data.sizes || {};
+  } catch {
+    return {};
+  }
 }
 
 export async function fetchFolderMetadata(
@@ -508,11 +559,22 @@ async function readStreamedBlobWithResume(params: {
   fallbackMime: string;
   expectedBytes: number;
   onProgress?: (loaded: number, total: number) => void;
+  onNetworkPauseChange?: (paused: boolean) => void;
+  onRetry?: (attempt: number) => void;
   maxBytes?: number;
   signal?: AbortSignal;
 }): Promise<{ blob: Blob; truncated: boolean }> {
-  const { initialRes, resumeFetcher, fallbackMime, expectedBytes, onProgress, maxBytes, signal } =
-    params;
+  const {
+    initialRes,
+    resumeFetcher,
+    fallbackMime,
+    expectedBytes,
+    onProgress,
+    onNetworkPauseChange,
+    onRetry,
+    maxBytes,
+    signal,
+  } = params;
 
   const contentLengthHeader = initialRes.headers.get('content-length');
   const totalBytes = contentLengthHeader ? Number(contentLengthHeader) : expectedBytes;
@@ -533,7 +595,33 @@ async function readStreamedBlobWithResume(params: {
   const chunks: Uint8Array<ArrayBuffer>[] = [];
   let loaded = 0;
   let resumeAttempts = 0;
+  let offlineRecoveries = 0;
   let truncated = initialRes.headers.get('x-preview-truncated') === 'true';
+
+  const resumeFromOffset = async (byteOffset: number): Promise<ReadableStreamDefaultReader<Uint8Array>> => {
+    if (!resumeFetcher) {
+      throw new Error('Stream interrupted before completion.');
+    }
+    const res = await withSmartRetry(
+      async () => {
+        const nextRes = await resumeFetcher(byteOffset);
+        if (!nextRes.ok) {
+          throw await parseErrorResponse(nextRes);
+        }
+        return nextRes;
+      },
+      {
+        maxAttempts: 4,
+        signal,
+        onNetworkPauseChange,
+        onRetry: (attempt) => onRetry?.(attempt),
+      }
+    );
+    if (res.status === 206 && res.body) {
+      return res.body.getReader();
+    }
+    throw new Error('Server did not honor byte-range resumption.');
+  };
 
   while (reader) {
     try {
@@ -546,14 +634,19 @@ async function readStreamedBlobWithResume(params: {
           resumeFetcher &&
           totalBytes > 0 &&
           loaded < totalBytes &&
-          resumeAttempts < 3 &&
           !signal?.aborted
         ) {
-          resumeAttempts++;
-          await sleepWithAbort(750 * resumeAttempts, signal);
-          const resumed = await resumeFetcher(loaded);
-          if (resumed.status === 206 && resumed.body) {
-            reader = resumed.body.getReader();
+          if (isBrowserOffline() && offlineRecoveries < 20) {
+            offlineRecoveries++;
+            await waitForNetworkOnline(signal, onNetworkPauseChange);
+            reader = await resumeFromOffset(loaded);
+            continue;
+          }
+          if (resumeAttempts < 4) {
+            resumeAttempts++;
+            onRetry?.(resumeAttempts);
+            await sleepWithAbort(750 * resumeAttempts, signal);
+            reader = await resumeFromOffset(loaded);
             continue;
           }
         }
@@ -587,23 +680,185 @@ async function readStreamedBlobWithResume(params: {
         // Ignore cancel errors
       }
       reader = null;
-      if (signal?.aborted || maxBytes || !resumeFetcher || loaded <= 0 || resumeAttempts >= 3) {
+
+      if (signal?.aborted || (streamErr instanceof DOMException && streamErr.name === 'AbortError')) {
+        throw streamErr;
+      }
+      if (maxBytes || !resumeFetcher || loaded <= 0) {
+        throw streamErr;
+      }
+
+      if (isLikelyNetworkDisconnect(streamErr) && offlineRecoveries < 20) {
+        offlineRecoveries++;
+        await waitForNetworkOnline(signal, onNetworkPauseChange);
+        reader = await resumeFromOffset(loaded);
+        continue;
+      }
+
+      if (resumeAttempts >= 4) {
         throw streamErr;
       }
       resumeAttempts++;
+      onRetry?.(resumeAttempts);
       await sleepWithAbort(900 * resumeAttempts, signal);
-      const resumed = await resumeFetcher(loaded);
-      if (resumed.status === 206 && resumed.body) {
-        reader = resumed.body.getReader();
-      } else {
-        throw streamErr;
-      }
+      reader = await resumeFromOffset(loaded);
     }
   }
 
   const contentType =
     initialRes.headers.get('content-type') || fallbackMime || 'application/octet-stream';
   return { blob: new Blob(chunks, { type: contentType }), truncated };
+}
+
+async function downloadByChunkedRanges(params: {
+  totalBytes: number;
+  fallbackMime: string;
+  fetchRange: (rangeHeader: string) => Promise<Response>;
+  onProgress?: (loaded: number, total: number) => void;
+  onNetworkPauseChange?: (paused: boolean) => void;
+  onRetry?: (attempt: number) => void;
+  signal?: AbortSignal;
+}): Promise<{ blob: Blob; truncated: boolean }> {
+  const {
+    totalBytes,
+    fallbackMime,
+    fetchRange,
+    onProgress,
+    onNetworkPauseChange,
+    onRetry,
+    signal,
+  } = params;
+
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  let offset = 0;
+  let resolvedMime = fallbackMime;
+  let chunkErrors = 0;
+  let offlineRecoveries = 0;
+
+  while (offset < totalBytes) {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    if (isBrowserOffline()) {
+      await waitForNetworkOnline(signal, onNetworkPauseChange);
+    }
+
+    const chunkEnd = Math.min(totalBytes - 1, offset + CHUNK_SIZE_BYTES - 1);
+    const rangeHeader = `bytes=${offset}-${chunkEnd}`;
+    const offsetAtChunkStart = offset;
+
+    try {
+      const res = await withSmartRetry(
+        async () => {
+          const response = await fetchRange(rangeHeader);
+          if (!response.ok) {
+            throw await parseErrorResponse(response);
+          }
+          return response;
+        },
+        {
+          maxAttempts: 4,
+          signal,
+          onNetworkPauseChange,
+          onRetry: (attempt) => onRetry?.(attempt),
+        }
+      );
+
+      resolvedMime = res.headers.get('content-type') || resolvedMime;
+
+      // If upstream returned HTTP 200 full body on the very first chunk, stream seamlessly
+      if (res.status === 200 && offset === 0) {
+        return readStreamedBlobWithResume({
+          initialRes: res,
+          resumeFetcher: (byteOffset) => fetchRange(`bytes=${byteOffset}-`),
+          fallbackMime: resolvedMime,
+          expectedBytes: totalBytes,
+          onProgress,
+          onNetworkPauseChange,
+          onRetry,
+          signal,
+        });
+      }
+
+      if (res.status === 200 && offset > 0) {
+        try {
+          await res.body?.cancel();
+        } catch {
+          // Ignore cancel error
+        }
+        throw new Error('Upstream ignored byte-range header during resumption.');
+      }
+
+      if (!res.body) {
+        const buf = new Uint8Array(await res.arrayBuffer());
+        if (buf.byteLength > 0) {
+          chunks.push(buf);
+          offset += buf.byteLength;
+          onProgress?.(offset, totalBytes);
+        } else {
+          break;
+        }
+        continue;
+      }
+
+      const reader = res.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+
+          const remaining = totalBytes - offset;
+          const sliceLen = Math.min(value.byteLength, remaining);
+          if (sliceLen <= 0) {
+            await reader.cancel();
+            break;
+          }
+
+          const copy = new Uint8Array(sliceLen);
+          copy.set(sliceLen < value.byteLength ? value.subarray(0, sliceLen) : value);
+          chunks.push(copy);
+          offset += sliceLen;
+          onProgress?.(offset, totalBytes);
+        }
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore release lock errors
+        }
+      }
+
+      if (offset === offsetAtChunkStart) {
+        throw new Error('Empty byte-range chunk received from upstream.');
+      }
+      chunkErrors = 0;
+    } catch (err: unknown) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        throw err;
+      }
+
+      if (isLikelyNetworkDisconnect(err) && offlineRecoveries < 20) {
+        offlineRecoveries++;
+        await waitForNetworkOnline(signal, onNetworkPauseChange);
+        continue;
+      }
+
+      if (!isRetryableDriveError(err) || chunkErrors >= 5) {
+        throw err;
+      }
+
+      chunkErrors++;
+      onRetry?.(chunkErrors);
+      const delayMs = Math.min(10_000, 800 * Math.pow(2, chunkErrors - 1));
+      await sleepWithAbort(delayMs, signal);
+    }
+  }
+
+  return {
+    blob: new Blob(chunks, { type: resolvedMime || 'application/octet-stream' }),
+    truncated: false,
+  };
 }
 
 export async function downloadDriveFileBlob(
@@ -613,7 +868,8 @@ export async function downloadDriveFileBlob(
   onProgress?: (loaded: number, total: number) => void,
   signal?: AbortSignal,
   overrideExportMime?: string,
-  onRetry?: (attempt: number) => void
+  onRetry?: (attempt: number) => void,
+  onNetworkPauseChange?: (paused: boolean) => void
 ): Promise<Blob> {
   const { blob } = await fetchDriveFileContent(
     item,
@@ -624,6 +880,7 @@ export async function downloadDriveFileBlob(
       signal,
       overrideExportMime,
       onRetry,
+      onNetworkPauseChange,
     }
   );
   return blob;
@@ -639,9 +896,11 @@ export async function fetchDriveFileContent(
     overrideExportMime?: string;
     maxBytes?: number;
     onRetry?: (attempt: number) => void;
+    onNetworkPauseChange?: (paused: boolean) => void;
   } = {}
 ): Promise<{ blob: Blob; truncated: boolean }> {
-  const { onProgress, signal, overrideExportMime, maxBytes, onRetry } = options;
+  const { onProgress, signal, overrideExportMime, maxBytes, onRetry, onNetworkPauseChange } =
+    options;
 
   let targetExportMime = overrideExportMime;
   if (item.isGoogleNative && !targetExportMime) {
@@ -669,6 +928,29 @@ export async function fetchDriveFileContent(
     }
 
     const endpoint = `/api/public/file/${encodeURIComponent(item.effectiveId)}?${params}`;
+
+    // Use explicit 8 MB chunked Range transfers for large binary files with known byte size
+    if (
+      !maxBytes &&
+      !targetExportMime &&
+      item.size &&
+      item.size >= CHUNKED_RANGE_THRESHOLD_BYTES
+    ) {
+      return downloadByChunkedRanges({
+        totalBytes: item.size,
+        fallbackMime: item.effectiveMimeType,
+        fetchRange: (rangeHeader) =>
+          fetch(endpoint, {
+            signal,
+            headers: { Range: rangeHeader },
+          }),
+        onProgress,
+        onNetworkPauseChange,
+        onRetry,
+        signal,
+      });
+    }
+
     return withSmartRetry(
       async () => {
         const res = await fetch(endpoint, { signal });
@@ -691,6 +973,8 @@ export async function fetchDriveFileContent(
           fallbackMime: targetExportMime || item.effectiveMimeType,
           expectedBytes: item.size || 0,
           onProgress,
+          onNetworkPauseChange,
+          onRetry,
           maxBytes,
           signal,
         });
@@ -698,6 +982,7 @@ export async function fetchDriveFileContent(
       {
         maxAttempts: 4,
         signal,
+        onNetworkPauseChange,
         onRetry: (attempt) => onRetry?.(attempt),
       }
     );
@@ -718,6 +1003,30 @@ export async function fetchDriveFileContent(
       acknowledgeAbuse: 'true',
     });
     url = `${DRIVE_API_BASE}/files/${encodeURIComponent(item.effectiveId)}?${params}`;
+  }
+
+  if (
+    !maxBytes &&
+    !item.isGoogleNative &&
+    item.size &&
+    item.size >= CHUNKED_RANGE_THRESHOLD_BYTES
+  ) {
+    return downloadByChunkedRanges({
+      totalBytes: item.size,
+      fallbackMime,
+      fetchRange: (rangeHeader) =>
+        fetch(url, {
+          signal,
+          headers: {
+            ...buildHeaders(accessToken, [{ id: item.effectiveId, key: item.resourceKey }]),
+            Range: rangeHeader,
+          },
+        }),
+      onProgress,
+      onNetworkPauseChange,
+      onRetry,
+      signal,
+    });
   }
 
   return withSmartRetry(
@@ -754,6 +1063,8 @@ export async function fetchDriveFileContent(
         fallbackMime,
         expectedBytes: item.size || 0,
         onProgress,
+        onNetworkPauseChange,
+        onRetry,
         maxBytes,
         signal,
       });
@@ -761,6 +1072,7 @@ export async function fetchDriveFileContent(
     {
       maxAttempts: 4,
       signal,
+      onNetworkPauseChange,
       onRetry: (attempt) => onRetry?.(attempt),
     }
   );
