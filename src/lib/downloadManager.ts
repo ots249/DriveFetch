@@ -6,7 +6,13 @@ import {
   DriveItem,
   ExportFormatPreference,
 } from '../types/drive';
-import { downloadDriveFileBlob, DriveApiError } from './driveApi';
+import {
+  buildPublicDirectDownloadUrl,
+  downloadDriveFileBlob,
+  DriveApiError,
+  isRateLimitError,
+  isRetryableDriveError,
+} from './driveApi';
 import { playZipCompleteChime } from './soundEffects';
 import {
   deduplicateZipPath,
@@ -14,6 +20,47 @@ import {
   getGoogleExportSpec,
   sanitizeFilename,
 } from './formatters';
+
+const ALREADY_COMPRESSED_EXTS = new Set([
+  'zip',
+  'rar',
+  '7z',
+  'gz',
+  'bz2',
+  'xz',
+  'zst',
+  'tar',
+  'mp4',
+  'mkv',
+  'mov',
+  'avi',
+  'webm',
+  'mp3',
+  'aac',
+  'm4a',
+  'flac',
+  'ogg',
+  'opus',
+  'jpg',
+  'jpeg',
+  'png',
+  'webp',
+  'gif',
+  'avif',
+  'heic',
+  'pdf',
+  'docx',
+  'xlsx',
+  'pptx',
+  'apk',
+  'iso',
+]);
+
+function isAlreadyCompressedFile(filename: string): boolean {
+  const dot = filename.lastIndexOf('.');
+  if (dot < 0) return false;
+  return ALREADY_COMPRESSED_EXTS.has(filename.slice(dot + 1).toLowerCase());
+}
 
 export function triggerBrowserDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -26,6 +73,20 @@ export function triggerBrowserDownload(blob: Blob, filename: string): void {
   setTimeout(() => {
     document.body.removeChild(anchor);
     URL.revokeObjectURL(url);
+  }, 1500);
+}
+
+export function triggerUrlDownload(url: string, filename: string): void {
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  anchor.click();
+  setTimeout(() => {
+    if (anchor.parentNode) {
+      document.body.removeChild(anchor);
+    }
   }, 1500);
 }
 
@@ -72,9 +133,24 @@ export function buildInitialTasks(
       totalBytes: item.size || 0,
       loadedBytes: 0,
       status: 'queued',
+      retries: 0,
       item,
     };
   });
+}
+
+export function shouldUseStreamZip(files: DriveItem[], isMobileDevice: boolean): boolean {
+  let totalBytes = 0;
+  let maxSingleBytes = 0;
+  for (const f of files) {
+    const sz = f.size || 0;
+    totalBytes += sz;
+    if (sz > maxSingleBytes) maxSingleBytes = sz;
+  }
+
+  const totalThreshold = isMobileDevice ? 120 * 1024 * 1024 : 350 * 1024 * 1024;
+  const singleThreshold = isMobileDevice ? 80 * 1024 * 1024 : 180 * 1024 * 1024;
+  return totalBytes >= totalThreshold || maxSingleBytes >= singleThreshold || files.length >= 250;
 }
 
 async function writeBlobToDirectory(
@@ -101,6 +177,252 @@ async function writeBlobToDirectory(
   }
 }
 
+interface ServerZipStatusResponse {
+  id: string;
+  archiveName: string;
+  phase: 'pending' | 'downloading' | 'finalizing' | 'done' | 'cancelled' | 'error';
+  startedAt: number;
+  bytesDownloaded: number;
+  totalBytes: number;
+  completedCount: number;
+  failedCount: number;
+  activeFileName: string;
+  currentSpeedBps: number;
+  speedHistory: DownloadSpeedPoint[];
+  tasks: Array<{
+    id: string;
+    zipPath: string;
+    totalBytes: number;
+    loadedBytes: number;
+    status: DownloadTaskItem['status'];
+    error?: string;
+    retries: number;
+  }>;
+  errorMessage?: string;
+}
+
+async function runServerStreamZipJob(params: {
+  files: DriveItem[];
+  archiveName: string;
+  accessToken: string | null;
+  exportPref: ExportFormatPreference;
+  signal: AbortSignal;
+  onUpdate: (state: DownloadJobState) => void;
+}): Promise<void> {
+  const { files, archiveName, accessToken, exportPref, signal, onUpdate } = params;
+  const allTasks = buildInitialTasks(files, exportPref);
+  const startedAt = Date.now();
+
+  const skippedTasks: DownloadTaskItem[] = [];
+  const streamableTasks: DownloadTaskItem[] = [];
+
+  for (const t of allTasks) {
+    if (t.item.isGoogleNative && !getGoogleExportSpec(t.item.effectiveMimeType, exportPref)) {
+      t.status = 'skipped';
+      t.error = 'Google Forms, Sites, and Maps cannot be exported directly.';
+      skippedTasks.push(t);
+    } else {
+      streamableTasks.push(t);
+    }
+  }
+
+  if (streamableTasks.length === 0) {
+    onUpdate({
+      mode: 'zip',
+      strategy: 'stream-zip',
+      archiveName,
+      phase: 'error',
+      tasks: allTasks,
+      zipPercent: 0,
+      startedAt,
+      bytesDownloaded: 0,
+      totalBytes: 0,
+      completedCount: 0,
+      failedCount: 0,
+      retryCount: 0,
+      activeFileName: '',
+      currentSpeedBps: 0,
+      speedHistory: [],
+      errorMessage: 'No exportable files in selection.',
+    });
+    return;
+  }
+
+  onUpdate({
+    mode: 'zip',
+    strategy: 'stream-zip',
+    archiveName,
+    phase: 'downloading',
+    tasks: allTasks,
+    zipPercent: 0,
+    startedAt,
+    bytesDownloaded: 0,
+    totalBytes: streamableTasks.reduce((acc, t) => acc + t.totalBytes, 0),
+    completedCount: 0,
+    failedCount: 0,
+    retryCount: 0,
+    activeFileName: 'Preparing direct 2+ GB ZIP64 stream...',
+    currentSpeedBps: 0,
+    speedHistory: [
+      { elapsedSec: 0, label: '0s', speedBps: 0, speedKBps: 0, bytesDownloaded: 0 },
+    ],
+  });
+
+  const manifestPayload = {
+    archiveName,
+    files: streamableTasks.map((t) => {
+      const spec = t.item.isGoogleNative
+        ? getGoogleExportSpec(t.item.effectiveMimeType, exportPref)
+        : null;
+      return {
+        id: t.item.effectiveId,
+        zipPath: t.zipPath,
+        resourceKey: t.item.resourceKey,
+        exportMime: spec?.mimeType,
+        sourceMime: t.item.effectiveMimeType,
+        size: t.item.size,
+      };
+    }),
+  };
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (accessToken) {
+    headers['Authorization'] = `Bearer ${accessToken}`;
+  }
+
+  const createRes = await fetch('/api/download/zip-session', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(manifestPayload),
+    signal,
+  });
+
+  if (!createRes.ok) {
+    let errText = 'Could not start streaming ZIP session.';
+    try {
+      const body = await createRes.json();
+      if (body?.error) errText = body.error;
+    } catch {
+      // Ignore parse error
+    }
+    throw new Error(errText);
+  }
+
+  const { sessionId } = (await createRes.json()) as { sessionId: string };
+  const safeArchiveName = `${sanitizeFilename(archiveName)}.zip`;
+
+  const onAbort = () => {
+    void fetch(`/api/download/zip-session/${encodeURIComponent(sessionId)}/cancel`, {
+      method: 'POST',
+    }).catch(() => {});
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
+
+  // Hand off archive download directly to browser's native disk writer (0 MB JS heap)
+  triggerUrlDownload(`/api/download/zip/${encodeURIComponent(sessionId)}`, safeArchiveName);
+
+  const taskItemMap = new Map(streamableTasks.map((t) => [t.id, t.item]));
+
+  try {
+    while (true) {
+      if (signal.aborted) {
+        onUpdate({
+          mode: 'zip',
+          strategy: 'stream-zip',
+          archiveName,
+          phase: 'cancelled',
+          tasks: allTasks.map((t) =>
+            t.status === 'queued' || t.status === 'downloading' ? { ...t, status: 'cancelled' } : t
+          ),
+          zipPercent: 0,
+          startedAt,
+          bytesDownloaded: 0,
+          totalBytes: 0,
+          completedCount: 0,
+          failedCount: 0,
+          retryCount: 0,
+          activeFileName: '',
+          currentSpeedBps: 0,
+          speedHistory: [],
+        });
+        return;
+      }
+
+      await new Promise((r) => setTimeout(r, 450));
+      if (signal.aborted) continue;
+
+      const statusRes = await fetch(
+        `/api/download/zip-session/${encodeURIComponent(sessionId)}/status`,
+        { signal }
+      );
+      if (!statusRes.ok) {
+        break;
+      }
+
+      const snap = (await statusRes.json()) as ServerZipStatusResponse;
+      const mergedTasks: DownloadTaskItem[] = [
+        ...snap.tasks.map((st) => ({
+          id: st.id,
+          name: st.zipPath.split('/').pop() || st.zipPath,
+          zipPath: st.zipPath,
+          totalBytes: st.totalBytes,
+          loadedBytes: st.loadedBytes,
+          status: st.status,
+          retries: st.retries,
+          error: st.error,
+          item: taskItemMap.get(st.id) || streamableTasks[0].item,
+        })),
+        ...skippedTasks,
+      ];
+
+      const totalRetries = snap.tasks.reduce((acc, t) => acc + (t.retries || 0), 0);
+      const mappedPhase: DownloadJobState['phase'] =
+        snap.phase === 'pending'
+          ? 'downloading'
+          : snap.phase === 'finalizing'
+            ? 'zipping'
+            : snap.phase;
+
+      onUpdate({
+        mode: 'zip',
+        strategy: 'stream-zip',
+        archiveName,
+        phase: mappedPhase,
+        tasks: mergedTasks,
+        zipPercent: snap.phase === 'finalizing' ? 96 : snap.phase === 'done' ? 100 : 0,
+        startedAt: snap.startedAt,
+        bytesDownloaded: snap.bytesDownloaded,
+        totalBytes: snap.totalBytes,
+        completedCount: snap.completedCount,
+        failedCount: snap.failedCount,
+        retryCount: totalRetries,
+        activeFileName: snap.activeFileName,
+        currentSpeedBps: snap.currentSpeedBps,
+        speedHistory: snap.speedHistory,
+        errorMessage: snap.errorMessage,
+      });
+
+      if (snap.phase === 'done') {
+        if (
+          snap.failedCount === 0 &&
+          (snap.bytesDownloaded >= 512 * 1024 || snap.completedCount >= 2)
+        ) {
+          playZipCompleteChime();
+        }
+        return;
+      }
+
+      if (snap.phase === 'cancelled' || snap.phase === 'error') {
+        return;
+      }
+    }
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 export async function runDownloadJob(params: {
   files: DriveItem[];
   mode: 'zip' | 'individual' | 'directory';
@@ -108,6 +430,7 @@ export async function runDownloadJob(params: {
   accessToken: string | null;
   exportPref: ExportFormatPreference;
   directoryHandle?: FileSystemDirectoryHandle;
+  isMobileDevice?: boolean;
   signal: AbortSignal;
   onUpdate: (state: DownloadJobState) => void;
   onAuthExpired?: () => void;
@@ -119,14 +442,58 @@ export async function runDownloadJob(params: {
     accessToken,
     exportPref,
     directoryHandle,
+    isMobileDevice = false,
     signal,
     onUpdate,
     onAuthExpired,
   } = params;
 
+  // Automatically route large 2+ GB archives through the server's zero-RAM ZIP64 streaming engine
+  if (mode === 'zip' && shouldUseStreamZip(files, isMobileDevice)) {
+    try {
+      await runServerStreamZipJob({
+        files,
+        archiveName,
+        accessToken,
+        exportPref,
+        signal,
+        onUpdate,
+      });
+      return;
+    } catch (err) {
+      if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return;
+      }
+      onUpdate({
+        mode: 'zip',
+        strategy: 'stream-zip',
+        archiveName,
+        phase: 'error',
+        tasks: buildInitialTasks(files, exportPref),
+        zipPercent: 0,
+        startedAt: Date.now(),
+        bytesDownloaded: 0,
+        totalBytes: 0,
+        completedCount: 0,
+        failedCount: files.length,
+        retryCount: 0,
+        activeFileName: '',
+        currentSpeedBps: 0,
+        speedHistory: [],
+        errorMessage:
+          err instanceof Error
+            ? err.message
+            : 'Could not start 2+ GB streaming ZIP download.',
+      });
+      return;
+    }
+  }
+
   const tasks = buildInitialTasks(files, exportPref);
   const startedAt = Date.now();
   const zip = mode === 'zip' ? new JSZip() : null;
+  const strategy: DownloadJobState['strategy'] =
+    mode === 'zip' ? 'browser-zip' : mode === 'directory' ? 'directory' : 'individual';
 
   let currentPhase: DownloadJobState['phase'] = 'downloading';
   let currentActiveFile = tasks[0]?.name || '';
@@ -145,21 +512,24 @@ export async function runDownloadJob(params: {
   let currentSpeedBps = 0;
   let lastSpeedSampleAt = startedAt;
   let lastEmit = 0;
+  let rateCooldownUntil = 0;
 
   const computeTotals = () => {
     let bytesDownloaded = 0;
     let totalBytes = 0;
     let completedCount = 0;
     let failedCount = 0;
+    let retryCount = 0;
 
     for (const t of tasks) {
       bytesDownloaded += t.loadedBytes;
       totalBytes += Math.max(t.totalBytes, t.loadedBytes);
       if (t.status === 'completed') completedCount++;
       if (t.status === 'failed') failedCount++;
+      retryCount += t.retries || 0;
     }
 
-    return { bytesDownloaded, totalBytes, completedCount, failedCount };
+    return { bytesDownloaded, totalBytes, completedCount, failedCount, retryCount };
   };
 
   const recordSpeedSample = (now: number, bytesDownloaded: number) => {
@@ -199,7 +569,8 @@ export async function runDownloadJob(params: {
     if (!force && now - lastEmit < 120) return;
     lastEmit = now;
 
-    const { bytesDownloaded, totalBytes, completedCount, failedCount } = computeTotals();
+    const { bytesDownloaded, totalBytes, completedCount, failedCount, retryCount } =
+      computeTotals();
     if (currentPhase === 'downloading') {
       recordSpeedSample(now, bytesDownloaded);
     } else if (currentPhase === 'done' || currentPhase === 'zipping') {
@@ -208,6 +579,7 @@ export async function runDownloadJob(params: {
 
     onUpdate({
       mode,
+      strategy,
       archiveName,
       phase: currentPhase,
       tasks: [...tasks],
@@ -217,6 +589,7 @@ export async function runDownloadJob(params: {
       totalBytes,
       completedCount,
       failedCount,
+      retryCount,
       activeFileName: currentActiveFile,
       currentSpeedBps: currentPhase === 'downloading' ? currentSpeedBps : 0,
       speedHistory: [...speedHistory],
@@ -231,91 +604,141 @@ export async function runDownloadJob(params: {
 
   emit({ phase: 'downloading', activeFileName: tasks[0]?.name || '' }, true);
 
-  // Concurrency of 3 for ZIP/directory mode; sequential (1) for individual downloads
   const concurrency = mode === 'individual' ? 1 : 3;
   let nextIndex = 0;
   let abortedForAuth = false;
+  const retryableFailedTasks: DownloadTaskItem[] = [];
 
-  const worker = async () => {
-    while (true) {
-      if (signal.aborted || abortedForAuth) return;
-      const idx = nextIndex++;
-      if (idx >= tasks.length) return;
-
-      const task = tasks[idx];
-
-      if (
-        task.item.isGoogleNative &&
-        !getGoogleExportSpec(task.item.effectiveMimeType, exportPref)
-      ) {
-        task.status = 'skipped';
-        task.error = 'Google Forms, Sites, and Maps cannot be exported directly.';
-        emit({ activeFileName: task.name }, true);
-        continue;
-      }
-
-      task.status = 'downloading';
+  const processTask = async (task: DownloadTaskItem, isRecoveryPass = false) => {
+    if (
+      task.item.isGoogleNative &&
+      !getGoogleExportSpec(task.item.effectiveMimeType, exportPref)
+    ) {
+      task.status = 'skipped';
+      task.error = 'Google Forms, Sites, and Maps cannot be exported directly.';
       emit({ activeFileName: task.name }, true);
+      return;
+    }
 
-      try {
-        const blob = await downloadDriveFileBlob(
-          task.item,
-          accessToken,
-          exportPref,
-          (loaded, total) => {
-            task.loadedBytes = loaded;
-            if (total > task.totalBytes) {
-              task.totalBytes = total;
-            }
-            emit({ activeFileName: task.name });
-          },
-          signal
-        );
+    // Adaptive rate-limit cooldown shared across workers
+    if (Date.now() < rateCooldownUntil) {
+      await new Promise((r) => setTimeout(r, Math.max(0, rateCooldownUntil - Date.now())));
+    }
 
-        task.loadedBytes = blob.size;
-        task.totalBytes = Math.max(task.totalBytes, blob.size);
+    task.status = 'downloading';
+    task.error = undefined;
+    emit({ activeFileName: task.name }, true);
 
-        if (mode === 'zip' && zip) {
-          zip.file(task.zipPath, blob);
-        } else if (mode === 'directory' && directoryHandle) {
-          await writeBlobToDirectory(directoryHandle, task.zipPath, blob);
-        } else {
-          triggerBrowserDownload(blob, task.name);
-          await new Promise((resolve) => setTimeout(resolve, 350));
-        }
-
+    try {
+      // For huge individual public files (>= 60 MB), stream natively to disk without JS memory buffering
+      if (mode === 'individual' && !accessToken && (task.item.size || 0) >= 60 * 1024 * 1024) {
+        triggerUrlDownload(buildPublicDirectDownloadUrl(task.item, exportPref), task.name);
+        task.loadedBytes = task.item.size || 0;
         task.status = 'completed';
         emit({ activeFileName: task.name }, true);
-      } catch (err: unknown) {
-        if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
-          task.status = 'cancelled';
-          return;
-        }
-        if (err instanceof DriveApiError && err.status === 401) {
-          abortedForAuth = true;
-          task.status = 'failed';
-          task.error = err.message;
-          onAuthExpired?.();
-          emit(
-            {
-              phase: 'error',
-              errorMessage: err.message,
-              activeFileName: '',
-            },
-            true
-          );
-          return;
-        }
-        task.status = 'failed';
-        task.error = err instanceof Error ? err.message : 'Download failed.';
-        emit({ activeFileName: task.name }, true);
+        await new Promise((resolve) => setTimeout(resolve, 450));
+        return;
       }
+
+      const blob = await downloadDriveFileBlob(
+        task.item,
+        accessToken,
+        exportPref,
+        (loaded, total) => {
+          task.loadedBytes = loaded;
+          if (total > task.totalBytes) {
+            task.totalBytes = total;
+          }
+          emit({ activeFileName: task.name });
+        },
+        signal,
+        undefined,
+        () => {
+          task.retries = (task.retries || 0) + 1;
+          emit({ activeFileName: task.name }, true);
+        }
+      );
+
+      task.loadedBytes = blob.size;
+      task.totalBytes = Math.max(task.totalBytes, blob.size);
+
+      if (mode === 'zip' && zip) {
+        const storeOnly = isAlreadyCompressedFile(task.name);
+        zip.file(task.zipPath, blob, {
+          compression: storeOnly ? 'STORE' : 'DEFLATE',
+          compressionOptions: storeOnly ? undefined : { level: 3 },
+        });
+      } else if (mode === 'directory' && directoryHandle) {
+        await writeBlobToDirectory(directoryHandle, task.zipPath, blob);
+      } else {
+        triggerBrowserDownload(blob, task.name);
+        await new Promise((resolve) => setTimeout(resolve, 350));
+      }
+
+      task.status = 'completed';
+      emit({ activeFileName: task.name }, true);
+    } catch (err: unknown) {
+      if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        task.status = 'cancelled';
+        return;
+      }
+      if (err instanceof DriveApiError && err.status === 401) {
+        abortedForAuth = true;
+        task.status = 'failed';
+        task.error = err.message;
+        onAuthExpired?.();
+        emit(
+          {
+            phase: 'error',
+            errorMessage: err.message,
+            activeFileName: '',
+          },
+          true
+        );
+        return;
+      }
+      if (isRateLimitError(err)) {
+        rateCooldownUntil = Date.now() + 5000;
+      }
+      task.status = 'failed';
+      task.error = err instanceof Error ? err.message : 'Download failed.';
+      if (!isRecoveryPass && isRetryableDriveError(err)) {
+        retryableFailedTasks.push(task);
+      }
+      emit({ activeFileName: task.name }, true);
     }
   };
 
-  const workers = Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker());
+  const worker = async (workerIdx: number) => {
+    while (true) {
+      if (signal.aborted || abortedForAuth) return;
+      // If under rate-limit cooldown, only worker 0 proceeds gently
+      if (workerIdx > 0 && Date.now() < rateCooldownUntil) {
+        await new Promise((r) => setTimeout(r, 800));
+        continue;
+      }
+      const idx = nextIndex++;
+      if (idx >= tasks.length) return;
+      await processTask(tasks[idx], false);
+    }
+  };
+
+  const workers = Array.from({ length: Math.min(concurrency, tasks.length) }, (_, i) =>
+    worker(i)
+  );
+
   try {
     await Promise.all(workers);
+
+    // Automatic low-concurrency recovery pass for any transient failures
+    if (!abortedForAuth && !signal.aborted && retryableFailedTasks.length > 0) {
+      for (const task of retryableFailedTasks) {
+        if (signal.aborted || abortedForAuth) break;
+        task.retries = (task.retries || 0) + 1;
+        await new Promise((r) => setTimeout(r, 1100));
+        await processTask(task, true);
+      }
+    }
 
     if (abortedForAuth) return;
 
@@ -350,8 +773,6 @@ export async function runDownloadJob(params: {
         const zipBlob = await zip.generateAsync(
           {
             type: 'blob',
-            compression: 'DEFLATE',
-            compressionOptions: { level: 3 },
           },
           (metadata) => {
             emit({

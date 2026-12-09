@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { User } from 'firebase/auth';
 import {
   AlertCircle,
-  AlertTriangle,
   Archive,
   Check,
   ChevronRight,
@@ -41,6 +40,7 @@ import {
   logout,
 } from './lib/driveAuth';
 import {
+  buildPublicDirectDownloadUrl,
   downloadDriveFileBlob,
   DriveApiError,
   loadFolderBundle,
@@ -50,11 +50,12 @@ import {
 import {
   exportManifestCsv,
   runDownloadJob,
+  shouldUseStreamZip,
   triggerBrowserDownload,
+  triggerUrlDownload,
 } from './lib/downloadManager';
 import { warmUpAudioContext } from './lib/soundEffects';
 import {
-  DEFAULT_FOLDER_URL,
   formatBytes,
   getDownloadFilename,
   getFileCategory,
@@ -72,7 +73,8 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 const RECENT_STORAGE_KEY = 'drivefetch_recent_folders_v1';
 const THEME_STORAGE_KEY = 'drivefetch_theme_v1';
 const EXPORT_STORAGE_KEY = 'drivefetch_export_pref_v1';
-const LARGE_ZIP_WARNING_BYTES = 500 * 1024 * 1024; // 500 MB
+const IS_MOBILE_DEVICE =
+  typeof navigator !== 'undefined' && /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 
 function loadRecentFolders(): RecentFolder[] {
   try {
@@ -118,8 +120,8 @@ export default function App() {
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  // Navigation & folder URL input (pre-filled with the user's shared folder link)
-  const [urlInput, setUrlInput] = useState(DEFAULT_FOLDER_URL);
+  // Navigation & folder URL input
+  const [urlInput, setUrlInput] = useState('');
   const [urlError, setUrlError] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -168,7 +170,6 @@ export default function App() {
   const loadAbortRef = useRef<AbortController | null>(null);
   const scanAbortRef = useRef<AbortController | null>(null);
   const downloadAbortRef = useRef<AbortController | null>(null);
-  const didInitialAutoLoad = useRef(false);
 
   useEffect(() => {
     try {
@@ -346,19 +347,6 @@ export default function App() {
     },
     [handleAuthExpired, saveRecentFolder]
   );
-
-  // Automatically load the pre-filled public folder on first mount
-  useEffect(() => {
-    if (didInitialAutoLoad.current) return;
-    didInitialAutoLoad.current = true;
-    const parsed = parseDriveFolderUrl(DEFAULT_FOLDER_URL);
-    if (parsed) {
-      void loadFolderById(parsed.folderId, {
-        resourceKey: parsed.resourceKey,
-        tokenOverride: null,
-      });
-    }
-  }, [loadFolderById]);
 
   const handleSignIn = useCallback(
     async (reloadUrl?: string) => {
@@ -686,42 +674,6 @@ export default function App() {
   const isJobRunning =
     downloadJob?.phase === 'downloading' || downloadJob?.phase === 'zipping';
 
-  // Download single file directly
-  const handleDownloadSingleFile = useCallback(
-    async (file: DriveItem) => {
-      let token = await getFreshAccessToken();
-      if (token) setHasToken(true);
-
-      setActiveSingleDownloadIds((prev) => new Set(prev).add(file.id));
-      try {
-        let blob: Blob;
-        try {
-          blob = await downloadDriveFileBlob(file, token, exportPref);
-        } catch (firstErr: unknown) {
-          if (token && firstErr instanceof DriveApiError && firstErr.status === 401) {
-            token = await handleAuthExpired();
-            blob = await downloadDriveFileBlob(file, token, exportPref);
-          } else {
-            throw firstErr;
-          }
-        }
-        const filename = getDownloadFilename(file, exportPref);
-        triggerBrowserDownload(blob, filename);
-      } catch (err: unknown) {
-        showNotice(
-          err instanceof Error ? `Failed to download ${file.name}: ${err.message}` : `Failed to download ${file.name}.`
-        );
-      } finally {
-        setActiveSingleDownloadIds((prev) => {
-          const next = new Set(prev);
-          next.delete(file.id);
-          return next;
-        });
-      }
-    },
-    [exportPref, handleAuthExpired, showNotice]
-  );
-
   // Start batch ZIP, individual, or directory save job
   const startBatchDownload = useCallback(
     async (
@@ -752,12 +704,70 @@ export default function App() {
         accessToken: token,
         exportPref,
         directoryHandle,
+        isMobileDevice: IS_MOBILE_DEVICE,
         signal: controller.signal,
         onUpdate: (state) => setDownloadJob(state),
         onAuthExpired: token ? () => void handleAuthExpired() : undefined,
       });
     },
     [activeFolder?.name, exportPref, handleAuthExpired, showNotice]
+  );
+
+  // Download single file directly (streams natively straight to disk for large 60MB–2+ GB files)
+  const handleDownloadSingleFile = useCallback(
+    async (file: DriveItem) => {
+      let token = await getFreshAccessToken();
+      if (token) setHasToken(true);
+
+      const filename = getDownloadFilename(file, exportPref);
+      const fileSize = file.size || 0;
+
+      // Stream huge public files directly through the browser download manager (0 MB JS heap)
+      if (!token && fileSize >= 60 * 1024 * 1024) {
+        triggerUrlDownload(buildPublicDirectDownloadUrl(file, exportPref), filename);
+        showNotice(`Streaming "${filename}" (${formatBytes(fileSize)}) directly to your downloads.`);
+        return;
+      }
+
+      // Route huge 200+ MB OAuth-private single files through the 2+ GB ZIP64 disk streamer
+      if (token && fileSize >= 200 * 1024 * 1024) {
+        warmUpAudioContext();
+        await startBatchDownload([file], 'zip', file.name);
+        return;
+      }
+
+      setActiveSingleDownloadIds((prev) => new Set(prev).add(file.id));
+      try {
+        let blob: Blob;
+        try {
+          blob = await downloadDriveFileBlob(file, token, exportPref);
+        } catch (firstErr: unknown) {
+          if (token && firstErr instanceof DriveApiError && firstErr.status === 401) {
+            token = await handleAuthExpired();
+            if (!token && fileSize >= 60 * 1024 * 1024) {
+              triggerUrlDownload(buildPublicDirectDownloadUrl(file, exportPref), filename);
+              showNotice(`Streaming "${filename}" directly to your downloads.`);
+              return;
+            }
+            blob = await downloadDriveFileBlob(file, token, exportPref);
+          } else {
+            throw firstErr;
+          }
+        }
+        triggerBrowserDownload(blob, filename);
+      } catch (err: unknown) {
+        showNotice(
+          err instanceof Error ? `Failed to download ${file.name}: ${err.message}` : `Failed to download ${file.name}.`
+        );
+      } finally {
+        setActiveSingleDownloadIds((prev) => {
+          const next = new Set(prev);
+          next.delete(file.id);
+          return next;
+        });
+      }
+    },
+    [exportPref, handleAuthExpired, showNotice, startBatchDownload]
   );
 
   // Resolves current selection (including selected subfolders!) or full folder into a flat list of DriveItems with relativePath
@@ -1037,15 +1047,15 @@ export default function App() {
     }
   }, [showNotice, targetFilesForDirectActions]);
 
-  const isMobileDevice =
-    typeof navigator !== 'undefined' && /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
   const supportsDirectoryPicker =
     typeof window !== 'undefined' &&
     typeof (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function';
 
   const hasActiveFilters = categoryFilter !== 'all' || searchQuery.trim().length > 0;
-  const zipWarningLimit = isMobileDevice ? 150 * 1024 * 1024 : LARGE_ZIP_WARNING_BYTES;
-  const showLargeZipWarning = targetDownloadBytes > zipWarningLimit;
+  const usesSmartStream = useMemo(
+    () => shouldUseStreamZip(targetFilesForDirectActions, IS_MOBILE_DEVICE),
+    [targetFilesForDirectActions]
+  );
 
   const selectionSummaryText = useMemo(() => {
     if (totalSelectedCount === 0) return '0';
@@ -1388,31 +1398,53 @@ export default function App() {
 
           {/* Empty State if no folder loaded and not loading */}
           {!activeFolder && !isLoadingFolder && !folderError && (
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-6 py-16 text-center space-y-3">
-              <FolderDown className="w-7 h-7 text-slate-400 mx-auto" />
-              <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                Paste any Google Drive folder link
-              </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-                Public folders load immediately without sign-in. Sign in with Google anytime to
-                access private or shared folders.
-              </p>
-              <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-5 sm:px-6 py-12 sm:py-16 text-center space-y-4">
+              <FolderDown className="w-8 h-8 text-blue-700 dark:text-blue-400 mx-auto" />
+              <div className="space-y-1.5">
+                <p className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Paste any Google Drive folder link
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto leading-relaxed">
+                  Public folders load immediately without sign-in. Sign in with Google anytime to
+                  access private or shared folders.
+                </p>
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleLoadUrl(urlInput);
+                }}
+                className="max-w-lg mx-auto flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1"
+              >
+                <input
+                  type="text"
+                  value={urlInput}
+                  onChange={(e) => {
+                    setUrlInput(e.target.value);
+                    if (urlError) setUrlError(null);
+                  }}
+                  placeholder="https://drive.google.com/drive/folders/..."
+                  aria-label="Paste Google Drive folder link"
+                  spellCheck={false}
+                  className="flex-1 min-w-0 min-h-[44px] sm:min-h-0 px-3.5 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 dark:focus:border-blue-400 focus:ring-2 focus:ring-blue-600/15"
+                />
                 <button
-                  type="button"
-                  onClick={() => handleLoadUrl(urlInput)}
-                  className="px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors cursor-pointer"
+                  type="submit"
+                  disabled={!urlInput.trim()}
+                  className="min-h-[44px] sm:min-h-0 px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-45 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap cursor-pointer"
                 >
                   Load folder
                 </button>
-                {!hasToken && (
+              </form>
+              {!hasToken && (
+                <div className="flex justify-center pt-1">
                   <GoogleSignInButton
                     onClick={() => void handleSignIn(urlInput)}
                     disabled={isLoggingIn}
-                    label="Sign in with Google"
+                    label={user ? 'Reconnect private Drive' : 'Sign in with Google'}
                   />
-                )}
-              </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -1460,18 +1492,25 @@ export default function App() {
           {/* Toolbar & File Table */}
           {(activeFolder || isLoadingFolder) && (
             <section className="space-y-3">
-              {/* Large ZIP Soft Warning */}
-              {showLargeZipWarning && !isJobRunning && (
-                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 rounded-lg text-amber-800 dark:text-amber-300">
+              {/* Smart 2+ GB Streaming Notice */}
+              {usesSmartStream && !isJobRunning && (
+                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/50 rounded-lg text-blue-800 dark:text-blue-300">
                   <span className="flex items-center gap-2">
-                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <Archive className="w-4 h-4 shrink-0" />
                     <span>
-                      Selected total is{' '}
-                      <strong className="font-mono tabular-nums">
-                        {formatBytes(targetDownloadBytes)}
-                      </strong>
-                      . Very large in-browser ZIP archives can hit browser memory limits—use Save to
-                      folder or download smaller batches.
+                      Smart Disk Streaming ready
+                      {targetDownloadBytes > 0 ? (
+                        <>
+                          {' '}
+                          (
+                          <strong className="font-mono tabular-nums">
+                            {formatBytes(targetDownloadBytes)}
+                          </strong>
+                          )
+                        </>
+                      ) : null}
+                      — large 2+ GB archives stream directly to disk with automatic retry and
+                      Range resume.
                     </span>
                   </span>
                 </div>

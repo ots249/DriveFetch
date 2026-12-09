@@ -1,7 +1,13 @@
 import { DriveFolderMeta, DriveItem, ExportFormatPreference } from '../types/drive';
-import { FOLDER_MIME, getGoogleExportSpec, SHORTCUT_MIME } from './formatters';
+import {
+  FOLDER_MIME,
+  getDownloadFilename,
+  getGoogleExportSpec,
+  SHORTCUT_MIME,
+} from './formatters';
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
+const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 
 export class DriveApiError extends Error {
   status: number;
@@ -15,6 +21,76 @@ export class DriveApiError extends Error {
     this.reason = reason;
     this.requiresAuth = requiresAuth;
   }
+}
+
+export function isRateLimitError(err: unknown): boolean {
+  if (!(err instanceof DriveApiError)) return false;
+  if (err.status === 429) return true;
+  return (
+    err.status === 403 &&
+    (err.reason === 'rateLimitExceeded' || err.reason === 'userRateLimitExceeded')
+  );
+}
+
+export function isRetryableDriveError(err: unknown): boolean {
+  if (err instanceof DOMException && err.name === 'AbortError') return false;
+  if (err instanceof DriveApiError) {
+    if (RETRYABLE_HTTP_STATUSES.has(err.status)) return true;
+    if (isRateLimitError(err)) return true;
+    return false;
+  }
+  // Network / incomplete chunked stream / fetch TypeError
+  return err instanceof TypeError || err instanceof Error;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export async function withSmartRetry<T>(
+  fn: (attempt: number) => Promise<T>,
+  options: {
+    maxAttempts?: number;
+    baseDelayMs?: number;
+    signal?: AbortSignal;
+    onRetry?: (attempt: number, err: unknown, delayMs: number) => void;
+  } = {}
+): Promise<T> {
+  const { maxAttempts = 4, baseDelayMs = 750, signal, onRetry } = options;
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    try {
+      return await fn(attempt);
+    } catch (err: unknown) {
+      lastError = err;
+      if (attempt === maxAttempts - 1 || !isRetryableDriveError(err)) {
+        throw err;
+      }
+      const jitter = Math.round(Math.random() * 350);
+      const delayMs = Math.min(12_000, baseDelayMs * Math.pow(2, attempt)) + jitter;
+      onRetry?.(attempt + 1, err, delayMs);
+      await sleepWithAbort(delayMs, signal);
+    }
+  }
+
+  throw lastError;
 }
 
 interface RawDriveFile {
@@ -79,7 +155,7 @@ async function parseErrorResponse(res: Response): Promise<DriveApiError> {
   if (res.status === 403) {
     if (reason === 'rateLimitExceeded' || reason === 'userRateLimitExceeded') {
       return new DriveApiError(
-        'Google Drive rate limit reached. Wait a moment and try again.',
+        'Google Drive rate limit reached. Retrying automatically...',
         403,
         reason,
         requiresAuth
@@ -141,43 +217,66 @@ function normalizeDriveFile(raw: RawDriveFile, relativePath: string): DriveItem 
   };
 }
 
+export function buildPublicDirectDownloadUrl(
+  item: DriveItem,
+  exportPref: ExportFormatPreference
+): string {
+  const params = new URLSearchParams();
+  params.set('download', '1');
+  params.set('filename', getDownloadFilename(item, exportPref));
+  if (item.resourceKey) params.set('resourceKey', item.resourceKey);
+  if (item.isGoogleNative) {
+    const spec = getGoogleExportSpec(item.effectiveMimeType, exportPref);
+    if (spec) {
+      params.set('exportMime', spec.mimeType);
+      params.set('sourceMime', item.effectiveMimeType);
+    }
+  }
+  return `/api/public/file/${encodeURIComponent(item.effectiveId)}?${params}`;
+}
+
 export async function fetchPublicFolderBundle(
   folderId: string,
   resourceKey?: string,
   relativePath = '',
   signal?: AbortSignal
 ): Promise<{ folder: DriveFolderMeta; items: DriveItem[] }> {
-  const params = new URLSearchParams();
-  if (resourceKey) params.set('resourceKey', resourceKey);
-  const qs = params.toString();
-  const res = await fetch(
-    `/api/public/folder/${encodeURIComponent(folderId)}${qs ? `?${qs}` : ''}`,
-    { signal }
-  );
+  return withSmartRetry(
+    async () => {
+      const params = new URLSearchParams();
+      if (resourceKey) params.set('resourceKey', resourceKey);
+      const qs = params.toString();
+      const res = await fetch(
+        `/api/public/folder/${encodeURIComponent(folderId)}${qs ? `?${qs}` : ''}`,
+        { signal }
+      );
 
-  if (!res.ok) {
-    throw await parseErrorResponse(res);
-  }
+      if (!res.ok) {
+        throw await parseErrorResponse(res);
+      }
 
-  const data = (await res.json()) as {
-    folder: DriveFolderMeta;
-    items: RawDriveFile[];
-  };
+      const data = (await res.json()) as {
+        folder: DriveFolderMeta;
+        items: RawDriveFile[];
+      };
 
-  const items = (data.items || [])
-    .map((raw) => normalizeDriveFile(raw, relativePath))
-    .sort((a, b) => {
-      if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;
-      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
-    });
+      const items = (data.items || [])
+        .map((raw) => normalizeDriveFile(raw, relativePath))
+        .sort((a, b) => {
+          if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;
+          return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+        });
 
-  return {
-    folder: {
-      ...data.folder,
-      source: 'public',
+      return {
+        folder: {
+          ...data.folder,
+          source: 'public',
+        },
+        items,
+      };
     },
-    items,
-  };
+    { maxAttempts: 3, signal }
+  );
 }
 
 export async function fetchFolderMetadata(
@@ -186,37 +285,42 @@ export async function fetchFolderMetadata(
   resourceKey?: string,
   signal?: AbortSignal
 ): Promise<DriveFolderMeta> {
-  const params = new URLSearchParams({
-    fields: 'id,name,mimeType,webViewLink,modifiedTime,resourceKey',
-    supportsAllDrives: 'true',
-  });
+  return withSmartRetry(
+    async () => {
+      const params = new URLSearchParams({
+        fields: 'id,name,mimeType,webViewLink,modifiedTime,resourceKey',
+        supportsAllDrives: 'true',
+      });
 
-  const res = await fetch(`${DRIVE_API_BASE}/files/${encodeURIComponent(folderId)}?${params}`, {
-    headers: buildHeaders(accessToken, [{ id: folderId, key: resourceKey }]),
-    signal,
-  });
+      const res = await fetch(`${DRIVE_API_BASE}/files/${encodeURIComponent(folderId)}?${params}`, {
+        headers: buildHeaders(accessToken, [{ id: folderId, key: resourceKey }]),
+        signal,
+      });
 
-  if (!res.ok) {
-    throw await parseErrorResponse(res);
-  }
+      if (!res.ok) {
+        throw await parseErrorResponse(res);
+      }
 
-  const data = (await res.json()) as RawDriveFile;
-  if (data.mimeType !== FOLDER_MIME && data.mimeType !== SHORTCUT_MIME) {
-    throw new DriveApiError(
-      `"${data.name}" is a file, not a Google Drive folder. Please paste a folder link.`,
-      400,
-      'notAFolder'
-    );
-  }
+      const data = (await res.json()) as RawDriveFile;
+      if (data.mimeType !== FOLDER_MIME && data.mimeType !== SHORTCUT_MIME) {
+        throw new DriveApiError(
+          `"${data.name}" is a file, not a Google Drive folder. Please paste a folder link.`,
+          400,
+          'notAFolder'
+        );
+      }
 
-  return {
-    id: data.id,
-    name: data.name,
-    webViewLink: data.webViewLink,
-    modifiedTime: data.modifiedTime,
-    resourceKey: data.resourceKey || resourceKey,
-    source: 'oauth',
-  };
+      return {
+        id: data.id,
+        name: data.name,
+        webViewLink: data.webViewLink,
+        modifiedTime: data.modifiedTime,
+        resourceKey: data.resourceKey || resourceKey,
+        source: 'oauth',
+      };
+    },
+    { maxAttempts: 3, signal }
+  );
 }
 
 export async function listFolderChildren(
@@ -243,29 +347,36 @@ export async function listFolderChildren(
   const query = `'${escapedId}' in parents and trashed = false`;
 
   do {
-    const params = new URLSearchParams({
-      q: query,
-      pageSize: '200',
-      fields:
-        'nextPageToken,files(id,name,mimeType,size,modifiedTime,webViewLink,iconLink,thumbnailLink,resourceKey,parents,shortcutDetails)',
-      orderBy: 'folder,name_natural',
-      supportsAllDrives: 'true',
-      includeItemsFromAllDrives: 'true',
-    });
-    if (pageToken) {
-      params.set('pageToken', pageToken);
-    }
+    const currentPageToken = pageToken;
+    const data = await withSmartRetry(
+      async () => {
+        const params = new URLSearchParams({
+          q: query,
+          pageSize: '200',
+          fields:
+            'nextPageToken,files(id,name,mimeType,size,modifiedTime,webViewLink,iconLink,thumbnailLink,resourceKey,parents,shortcutDetails)',
+          orderBy: 'folder,name_natural',
+          supportsAllDrives: 'true',
+          includeItemsFromAllDrives: 'true',
+        });
+        if (currentPageToken) {
+          params.set('pageToken', currentPageToken);
+        }
 
-    const res = await fetch(`${DRIVE_API_BASE}/files?${params}`, {
-      headers: buildHeaders(accessToken, [{ id: folderId, key: resourceKey }]),
-      signal,
-    });
+        const res = await fetch(`${DRIVE_API_BASE}/files?${params}`, {
+          headers: buildHeaders(accessToken, [{ id: folderId, key: resourceKey }]),
+          signal,
+        });
 
-    if (!res.ok) {
-      throw await parseErrorResponse(res);
-    }
+        if (!res.ok) {
+          throw await parseErrorResponse(res);
+        }
 
-    const data = (await res.json()) as { nextPageToken?: string; files?: RawDriveFile[] };
+        return (await res.json()) as { nextPageToken?: string; files?: RawDriveFile[] };
+      },
+      { maxAttempts: 3, signal }
+    );
+
     for (const raw of data.files || []) {
       items.push(normalizeDriveFile(raw, relativePath));
     }
@@ -391,59 +502,107 @@ export async function scanFolderRecursively(
   return { files: allFiles, folders: allFolders };
 }
 
-async function readStreamedBlob(
-  res: Response,
-  fallbackMime: string,
-  expectedBytes: number,
-  onProgress?: (loaded: number, total: number) => void,
-  maxBytes?: number
-): Promise<{ blob: Blob; truncated: boolean }> {
-  const contentLengthHeader = res.headers.get('content-length');
+async function readStreamedBlobWithResume(params: {
+  initialRes: Response;
+  resumeFetcher?: (byteOffset: number) => Promise<Response>;
+  fallbackMime: string;
+  expectedBytes: number;
+  onProgress?: (loaded: number, total: number) => void;
+  maxBytes?: number;
+  signal?: AbortSignal;
+}): Promise<{ blob: Blob; truncated: boolean }> {
+  const { initialRes, resumeFetcher, fallbackMime, expectedBytes, onProgress, maxBytes, signal } =
+    params;
+
+  const contentLengthHeader = initialRes.headers.get('content-length');
   const totalBytes = contentLengthHeader ? Number(contentLengthHeader) : expectedBytes;
 
-  if (!res.body) {
-    const blob = await res.blob();
+  if (!initialRes.body) {
+    const blob = await initialRes.blob();
     const sliced = maxBytes && blob.size > maxBytes ? blob.slice(0, maxBytes) : blob;
     onProgress?.(sliced.size, sliced.size);
     return {
       blob: sliced,
       truncated:
         (Boolean(maxBytes) && blob.size > maxBytes!) ||
-        res.headers.get('x-preview-truncated') === 'true',
+        initialRes.headers.get('x-preview-truncated') === 'true',
     };
   }
 
-  const reader = res.body.getReader();
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = initialRes.body.getReader();
   const chunks: Uint8Array<ArrayBuffer>[] = [];
   let loaded = 0;
-  let truncated = res.headers.get('x-preview-truncated') === 'true';
+  let resumeAttempts = 0;
+  let truncated = initialRes.headers.get('x-preview-truncated') === 'true';
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-
-    if (maxBytes && loaded + value.byteLength >= maxBytes) {
-      const remaining = maxBytes - loaded;
-      if (remaining > 0) {
-        const copy = new Uint8Array(remaining);
-        copy.set(value.subarray(0, remaining));
-        chunks.push(copy);
-        loaded += remaining;
+  while (reader) {
+    try {
+      const { done, value } = await reader.read();
+      if (done) {
+        reader = null;
+        // Auto-resume if connection closed cleanly before Content-Length
+        if (
+          !maxBytes &&
+          resumeFetcher &&
+          totalBytes > 0 &&
+          loaded < totalBytes &&
+          resumeAttempts < 3 &&
+          !signal?.aborted
+        ) {
+          resumeAttempts++;
+          await sleepWithAbort(750 * resumeAttempts, signal);
+          const resumed = await resumeFetcher(loaded);
+          if (resumed.status === 206 && resumed.body) {
+            reader = resumed.body.getReader();
+            continue;
+          }
+        }
+        break;
       }
-      truncated = true;
-      await reader.cancel();
-      break;
-    }
+      if (!value) continue;
 
-    const copy = new Uint8Array(value.byteLength);
-    copy.set(value);
-    chunks.push(copy);
-    loaded += value.byteLength;
-    onProgress?.(loaded, totalBytes > 0 ? totalBytes : loaded);
+      if (maxBytes && loaded + value.byteLength >= maxBytes) {
+        const remaining = maxBytes - loaded;
+        if (remaining > 0) {
+          const copy = new Uint8Array(remaining);
+          copy.set(value.subarray(0, remaining));
+          chunks.push(copy);
+          loaded += remaining;
+        }
+        truncated = true;
+        await reader.cancel();
+        reader = null;
+        break;
+      }
+
+      const copy = new Uint8Array(value.byteLength);
+      copy.set(value);
+      chunks.push(copy);
+      loaded += value.byteLength;
+      onProgress?.(loaded, totalBytes > 0 ? totalBytes : loaded);
+    } catch (streamErr) {
+      try {
+        await reader?.cancel();
+      } catch {
+        // Ignore cancel errors
+      }
+      reader = null;
+      if (signal?.aborted || maxBytes || !resumeFetcher || loaded <= 0 || resumeAttempts >= 3) {
+        throw streamErr;
+      }
+      resumeAttempts++;
+      await sleepWithAbort(900 * resumeAttempts, signal);
+      const resumed = await resumeFetcher(loaded);
+      if (resumed.status === 206 && resumed.body) {
+        reader = resumed.body.getReader();
+      } else {
+        throw streamErr;
+      }
+    }
   }
 
-  const contentType = res.headers.get('content-type') || fallbackMime || 'application/octet-stream';
+  const contentType =
+    initialRes.headers.get('content-type') || fallbackMime || 'application/octet-stream';
   return { blob: new Blob(chunks, { type: contentType }), truncated };
 }
 
@@ -453,7 +612,8 @@ export async function downloadDriveFileBlob(
   exportPref: ExportFormatPreference,
   onProgress?: (loaded: number, total: number) => void,
   signal?: AbortSignal,
-  overrideExportMime?: string
+  overrideExportMime?: string,
+  onRetry?: (attempt: number) => void
 ): Promise<Blob> {
   const { blob } = await fetchDriveFileContent(
     item,
@@ -463,6 +623,7 @@ export async function downloadDriveFileBlob(
       onProgress,
       signal,
       overrideExportMime,
+      onRetry,
     }
   );
   return blob;
@@ -477,9 +638,10 @@ export async function fetchDriveFileContent(
     signal?: AbortSignal;
     overrideExportMime?: string;
     maxBytes?: number;
+    onRetry?: (attempt: number) => void;
   } = {}
 ): Promise<{ blob: Blob; truncated: boolean }> {
-  const { onProgress, signal, overrideExportMime, maxBytes } = options;
+  const { onProgress, signal, overrideExportMime, maxBytes, onRetry } = options;
 
   let targetExportMime = overrideExportMime;
   if (item.isGoogleNative && !targetExportMime) {
@@ -506,21 +668,38 @@ export async function fetchDriveFileContent(
       params.set('maxBytes', String(maxBytes));
     }
 
-    const res = await fetch(
-      `/api/public/file/${encodeURIComponent(item.effectiveId)}?${params}`,
-      { signal }
-    );
+    const endpoint = `/api/public/file/${encodeURIComponent(item.effectiveId)}?${params}`;
+    return withSmartRetry(
+      async () => {
+        const res = await fetch(endpoint, { signal });
+        if (!res.ok) {
+          throw await parseErrorResponse(res);
+        }
 
-    if (!res.ok) {
-      throw await parseErrorResponse(res);
-    }
+        const resumeFetcher =
+          !maxBytes && !targetExportMime
+            ? async (byteOffset: number) =>
+                fetch(endpoint, {
+                  signal,
+                  headers: { Range: `bytes=${byteOffset}-` },
+                })
+            : undefined;
 
-    return readStreamedBlob(
-      res,
-      targetExportMime || item.effectiveMimeType,
-      item.size || 0,
-      onProgress,
-      maxBytes
+        return readStreamedBlobWithResume({
+          initialRes: res,
+          resumeFetcher,
+          fallbackMime: targetExportMime || item.effectiveMimeType,
+          expectedBytes: item.size || 0,
+          onProgress,
+          maxBytes,
+          signal,
+        });
+      },
+      {
+        maxAttempts: 4,
+        signal,
+        onRetry: (attempt) => onRetry?.(attempt),
+      }
     );
   }
 
@@ -541,19 +720,48 @@ export async function fetchDriveFileContent(
     url = `${DRIVE_API_BASE}/files/${encodeURIComponent(item.effectiveId)}?${params}`;
   }
 
-  const headers = buildHeaders(accessToken, [{ id: item.effectiveId, key: item.resourceKey }]);
-  if (maxBytes && !item.isGoogleNative) {
-    (headers as Record<string, string>)['Range'] = `bytes=0-${maxBytes - 1}`;
-  }
+  return withSmartRetry(
+    async () => {
+      const headers = buildHeaders(accessToken, [{ id: item.effectiveId, key: item.resourceKey }]);
+      if (maxBytes && !item.isGoogleNative) {
+        (headers as Record<string, string>)['Range'] = `bytes=0-${maxBytes - 1}`;
+      }
 
-  const res = await fetch(url, {
-    headers,
-    signal,
-  });
+      const res = await fetch(url, {
+        headers,
+        signal,
+      });
 
-  if (!res.ok) {
-    throw await parseErrorResponse(res);
-  }
+      if (!res.ok) {
+        throw await parseErrorResponse(res);
+      }
 
-  return readStreamedBlob(res, fallbackMime, item.size || 0, onProgress, maxBytes);
+      const resumeFetcher =
+        !maxBytes && !item.isGoogleNative
+          ? async (byteOffset: number) =>
+              fetch(url, {
+                signal,
+                headers: {
+                  ...buildHeaders(accessToken, [{ id: item.effectiveId, key: item.resourceKey }]),
+                  Range: `bytes=${byteOffset}-`,
+                },
+              })
+          : undefined;
+
+      return readStreamedBlobWithResume({
+        initialRes: res,
+        resumeFetcher,
+        fallbackMime,
+        expectedBytes: item.size || 0,
+        onProgress,
+        maxBytes,
+        signal,
+      });
+    },
+    {
+      maxAttempts: 4,
+      signal,
+      onRetry: (attempt) => onRetry?.(attempt),
+    }
+  );
 }

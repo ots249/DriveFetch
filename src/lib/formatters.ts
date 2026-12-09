@@ -1,8 +1,5 @@
 import { DriveItem, ExportFormatPreference, FileCategory } from '../types/drive';
 
-export const DEFAULT_FOLDER_URL =
-  'https://drive.google.com/drive/u/0/mobile/folders/1adr_dOUaF-YzEqUiuiGUrnNExW3gCTXI';
-
 export const FOLDER_MIME = 'application/vnd.google-apps.folder';
 export const SHORTCUT_MIME = 'application/vnd.google-apps.shortcut';
 

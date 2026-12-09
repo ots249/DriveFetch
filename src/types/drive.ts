@@ -75,6 +75,7 @@ export interface DownloadTaskItem {
   totalBytes: number;
   loadedBytes: number;
   status: DownloadItemStatus;
+  retries?: number;
   error?: string;
   item: DriveItem;
 }
@@ -89,6 +90,7 @@ export interface DownloadSpeedPoint {
 
 export interface DownloadJobState {
   mode: 'zip' | 'individual' | 'directory';
+  strategy?: 'browser-zip' | 'stream-zip' | 'individual' | 'directory';
   archiveName: string;
   phase: 'idle' | 'downloading' | 'zipping' | 'done' | 'cancelled' | 'error';
   tasks: DownloadTaskItem[];
@@ -98,6 +100,7 @@ export interface DownloadJobState {
   totalBytes: number;
   completedCount: number;
   failedCount: number;
+  retryCount?: number;
   activeFileName: string;
   currentSpeedBps: number;
   speedHistory: DownloadSpeedPoint[];

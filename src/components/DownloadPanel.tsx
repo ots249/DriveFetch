@@ -134,6 +134,14 @@ export const DownloadPanel: React.FC<DownloadPanelProps> = ({
                 {getHeadline()}
               </p>
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums mt-0.5">
+                {job.strategy === 'stream-zip' && (
+                  <>
+                    <span className="text-blue-700 dark:text-blue-400 font-sans font-medium">
+                      Direct disk stream · 2+ GB ready
+                    </span>
+                    <span aria-hidden="true">·</span>
+                  </>
+                )}
                 <span>
                   {job.completedCount}/{totalCount} files
                 </span>
@@ -150,6 +158,14 @@ export const DownloadPanel: React.FC<DownloadPanelProps> = ({
                     <span aria-hidden="true">·</span>
                     <span className="text-blue-700 dark:text-blue-400 font-medium">
                       {formatSpeed(liveSpeed)}
+                    </span>
+                  </>
+                )}
+                {(job.retryCount || 0) > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-slate-600 dark:text-slate-300 font-sans">
+                      {job.retryCount} auto-retried
                     </span>
                   </>
                 )}
@@ -439,7 +455,14 @@ export const DownloadPanel: React.FC<DownloadPanelProps> = ({
                       }`}
                     />
                     <div className="min-w-0 flex-1">
-                      <p className="text-slate-800 dark:text-slate-200 truncate">{task.zipPath}</p>
+                      <p className="text-slate-800 dark:text-slate-200 truncate">
+                        {task.zipPath}
+                        {(task.retries || 0) > 0 && (
+                          <span className="ml-2 text-[11px] font-mono text-amber-600 dark:text-amber-400">
+                            (retried ×{task.retries})
+                          </span>
+                        )}
+                      </p>
                       {task.error && (
                         <p className="text-red-600 dark:text-red-400 truncate mt-0.5">{task.error}</p>
                       )}
