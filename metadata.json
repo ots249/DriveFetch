@@ -1,0 +1,6 @@
+{
+  "name": "DriveFetch — Google Drive Folder Downloader",
+  "description": "Browse, filter, and download entire Google Drive folders or selected files as a structured ZIP archive directly in your browser.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
